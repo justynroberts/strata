@@ -194,6 +194,8 @@ struct Palette: View {
     @State private var rows: [Entry] = []
     @FocusState private var focus: Bool
     struct Entry: Identifiable { let id: String; let title: String; let detail: String; let symbol: String; let key: String; let run: @MainActor () -> Void }
+    @State private var looking = false
+    @State private var eager = false
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.opacity(0.35).onTapGesture { close() }
@@ -204,7 +206,7 @@ struct Palette: View {
                         .onKeyPress(.downArrow) { at = min(rows.count - 1, at + 1); return .handled }
                         .onKeyPress(.upArrow) { at = max(0, at - 1); return .handled }
                         .onKeyPress(.tab) { complete(); return .handled }
-                        .onSubmit { pick(at) }.onExitCommand { close() }
+                        .onSubmit { if looking { eager = true } else { pick(at) } }.onExitCommand { close() }
                 }.padding(.horizontal, 14).frame(height: 46)
                 Rectangle().fill(Theme.line).frame(height: 1)
                 ScrollViewReader { r in
@@ -218,7 +220,7 @@ struct Palette: View {
                                 }.padding(.horizontal, 14).frame(height: 32).background(i == at ? Theme.select : .clear).contentShape(Rectangle()).onTapGesture { pick(i) }.id(e.id)
                                     .accessibilityElement(children: .combine).accessibilityAddTraits(i == at ? [.isButton, .isSelected] : .isButton)
                             }
-                            if rows.isEmpty { Text("Nothing matches").foregroundStyle(Theme.text3).frame(height: 44) }
+                            if rows.isEmpty { Text(looking ? "Looking…" : "Nothing matches").foregroundStyle(Theme.text3).frame(height: 44) }
                         }.padding(.vertical, 4)
                     }.frame(maxHeight: 360).fixedSize(horizontal: false, vertical: true)
                     .onChange(of: at) { if rows.indices.contains(at) { r.scrollTo(rows[at].id) } }
@@ -227,7 +229,7 @@ struct Palette: View {
             .frame(width: 580).background(Theme.surface, in: RoundedRectangle(cornerRadius: 10)).clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.lineStrong)).shadow(color: .black.opacity(0.3), radius: 8, y: 2).padding(.top, 90)
         }
-        .onAppear { focus = true; build() }.onChange(of: q) { at = 0; build() }
+        .onAppear { focus = true; build() }.onChange(of: q) { at = 0; looking = false; eager = false; build() }
     }
     private var prompt: String {
         switch mode { case .all: return "Jump or run"; case .go: return "Go to"; case let .send(m): return "\(m ? "Move" : "Copy") \(Fmt.count(w.tab.selection.count, "item")) to" }
@@ -248,7 +250,9 @@ struct Palette: View {
         if q.hasPrefix("/") || q.hasPrefix("~") {
             let full = (q as NSString).expandingTildeInPath, ends = q.hasSuffix("/") || q == "~"
             let dir = ends ? full : (full as NSString).deletingLastPathComponent, part = ends ? "" : (full as NSString).lastPathComponent.lowercased()
+            // The old rows answer an older question. Left in place, Return would send files to one of them.
             let asked = q
+            rows = []; looking = true
             Task {
               // Off the main thread: the path may be on a server that has gone away.
               let found = await Task.detached { () -> [String] in
@@ -258,7 +262,11 @@ struct Palette: View {
             out += kids.filter { $0.isBrowsable && $0.name.lowercased().hasPrefix(part) }.map(\.path).filter { $0 != full }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
                 return Array(out.prefix(60))
               }.value
-              if asked == q { rows = found.map(folder) }
+              guard asked == q else { return }
+              looking = false; rows = found.map(folder)
+              // Return was pressed early: go only if what was typed really exists.
+              if eager, rows.first?.id == (full == "/" || !full.hasSuffix("/") ? full : String(full.dropLast())) { pick(0) }
+              eager = false
             }
             return
         }

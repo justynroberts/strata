@@ -15,6 +15,7 @@ final class Updater {
     private(set) var installing = false
     var auto: Bool { didSet { defaults.set(auto, forKey: "autoUpdate"); if auto { Task { await check() } } } }
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var updated: URL?
     private init() { auto = defaults.object(forKey: "autoUpdate") as? Bool ?? true }
 
     struct Problem: LocalizedError { let errorDescription: String?; init(_ s: String) { errorDescription = s } }
@@ -49,11 +50,13 @@ final class Updater {
         Task {
             let notes = r.notes.isEmpty ? "" : "\n\n" + (r.notes.count > 900 ? r.notes.prefix(900) + "…" : r.notes)
             guard await Actions.confirm(w, "Strata \(r.version) is ready", "You have \(Self.version). Strata will install it and reopen." + notes, ["Install and Reopen", "Later"]) == 0 else { return }
-            guard AppState.shared.jobs.isEmpty else { Actions.alert(w, "Files are still being copied", "Install the update when they have finished."); return }
+            guard AppState.shared.idle else { Actions.alert(w, "Strata is still working on files", "Install the update when they have finished."); return }
             installing = true; defer { installing = false }
             do {
                 let app = try await Self.install(r)
-                Self.reopen(app)
+                ready = nil; updated = app
+                NSApp.terminate(nil)
+                updated = nil // Only reached if quitting was called off. The new version opens next time.
             } catch { Actions.alert(w, "The update wasn’t installed", error.localizedDescription + "\n\nThis copy has not been changed.") }
         }
     }
@@ -97,13 +100,28 @@ final class Updater {
         try verify(staged, team: team)
         let v = Bundle(url: staged)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
         guard v == r.version, Release.isNewer(v, than: await version) else { throw Problem("The download is version \(v), not \(r.version).") }
+        try canRun(staged)
+        // The download may have taken a while.
+        guard await AppState.shared.idle else { throw Problem("Strata started working on files in the meantime. Install the update when that has finished.") }
         _ = try fm.replaceItemAt(here, withItemAt: staged)
         return here
     }
 
+    /// A correct build for some other Mac would replace a working app with one that won't open.
+    nonisolated private static func canRun(_ app: URL) throws {
+        guard let b = Bundle(url: app) else { throw Problem("The download is damaged.") }
+        let need = (b.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String ?? "0").split(separator: ".").map { Int($0) ?? 0 } + [0, 0]
+        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: need[0], minorVersion: need[1], patchVersion: need.count > 4 ? need[2] : 0)) else { throw Problem("The new version needs macOS \(need[0]).\(need[1]) or later.") }
+        #if arch(arm64)
+        let mine = NSBundleExecutableArchitectureARM64
+        #else
+        let mine = NSBundleExecutableArchitectureX86_64
+        #endif
+        guard b.executableArchitectures?.contains(where: { $0.intValue == mine }) == true else { throw Problem("The new version isn’t made for this Mac’s processor.") }
+    }
     nonisolated private static func verify(_ app: URL, team: String) throws {
         var code: SecStaticCode?, rule: SecRequirement?
-        let text = "identifier \"com.fintonlabs.strata\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"\(team)\""
+        let text = "identifier \"com.fintonlabs.strata\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"\(team)\" and notarized"
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(text as CFString, [], &rule) == errSecSuccess,
               SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode), rule) == errSecSuccess
@@ -117,10 +135,11 @@ final class Updater {
         return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
     }
     /// Waits for this copy to be gone, then opens the new one.
-    private static func reopen(_ app: URL) {
+    func reopenIfUpdated() {
+        guard let app = updated else { return }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"", app.path, "\(ProcessInfo.processInfo.processIdentifier)"]
-        try? p.run(); NSApp.terminate(nil)
+        try? p.run()
     }
     nonisolated private static func run(_ tool: String, _ args: [String]) throws {
         let p = Process(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = args

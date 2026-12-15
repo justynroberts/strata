@@ -43,6 +43,9 @@ final class AppState {
     var undoStack: [UndoRecord] = []
     var redoStack: [UndoRecord] = []
     var undoing = false
+    /// Undo, Trash and Delete in progress. They have no progress row, but quitting must still wait for them.
+    var working = 0
+    var idle: Bool { jobs.isEmpty && working == 0 }
     /// Visit counts with the last visit, for ranking jump targets.
     var visits: [String: [Double]] { didSet { save(visits, "visits") } }
     var cutPaths: Set<String> = []

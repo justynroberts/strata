@@ -144,7 +144,9 @@ enum Actions {
         let tab = w.tab, at = tab.path, gone = Set(files.map(\.path))
         let next = neighbour(of: files, in: tab)
         Task {
+            app.working += 1
             let r = await Task.detached { FileOps.trash(urls) }.value
+            app.working -= 1
             finish(r, w, said: "Moved \(Fmt.count(r.record.steps.count, "item")) to the Trash", select: false)
             // The person may have gone elsewhere by now. Only this list, and only if they picked nothing new.
             if r.errors.isEmpty, tab.path == at, tab.selection.isSubset(of: gone) { tab.selection = next.map { [$0] } ?? [] }
@@ -161,7 +163,9 @@ enum Actions {
             let what = files.count == 1 ? "“\(files[0].name)”" : Fmt.count(files.count, "item")
             guard await confirm(w, "Delete \(what) for good?", "This skips the Trash and can’t be undone.", ["Delete", "Cancel"], destructive: true) == 0 else { return }
             let urls = files.map(\.url)
+            app.working += 1
             let errors = await Task.detached { FileOps.delete(urls) }.value
+            app.working -= 1
             finish(OpResult(record: UndoRecord(label: ""), errors: errors), w)
             if errors.isEmpty { w.say("Deleted \(what)") }
         }
@@ -171,10 +175,10 @@ enum Actions {
     static func undo(_ w: WindowModel, redo: Bool) {
         guard !app.undoing else { w.say("Still \(redo ? "redoing" : "undoing") the last one"); return }
         guard let r = redo ? app.redoStack.popLast() : app.undoStack.popLast() else { return }
-        app.undoing = true
+        app.undoing = true; app.working += 1
         Task {
             let back = await Task.detached { FileOps.undo(r) }.value
-            app.undoing = false
+            app.undoing = false; app.working -= 1
             if !back.record.steps.isEmpty { if redo { app.undoStack.append(back.record) } else { app.redoStack.append(back.record) } }
             // What failed can be tried once more, for example after making room on the disk.
             if !back.failed.isEmpty, !r.retried {

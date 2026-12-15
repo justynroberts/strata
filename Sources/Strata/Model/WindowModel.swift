@@ -81,11 +81,23 @@ final class WindowModel {
     /// Called by a file view when it appears. Takes the keyboard only if nothing else has it.
     func adopt(_ v: NSView, _ t: BrowserTab) {
         guard let i = panes.firstIndex(where: { $0.tab === t }) else { return }
+        let new = panes[i].focusView !== v
         panes[i].focusView = v
+        // Once it has settled, a search field keeps the keyboard for as long as it likes.
+        guard new || v.window?.firstResponder === v.window else { return }
         guard i == active || !split, palette == nil, sheet == nil else { return }
-        DispatchQueue.main.async { [weak v] in
-            guard let v, let w = v.window, w.firstResponder === w else { return }
-            w.makeFirstResponder(v)
+        take(v, t, tries: 10)
+    }
+    /// The new view can arrive before it is in the window, or before the old one has let go, so this looks again for half a second.
+    private func take(_ v: NSView, _ t: BrowserTab, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (tries == 10 ? 0 : 0.05)) { [weak self, weak v] in
+            guard let self, let v, self.tab === t, self.pane.focusView === v, self.palette == nil, self.sheet == nil else { return }
+            if let w = v.window {
+                if w.firstResponder === v { return }
+                let held = w.firstResponder as? NSView
+                if held == nil || held?.window !== w { w.makeFirstResponder(v); return }
+            }
+            if tries > 0 { self.take(v, t, tries: tries - 1) }
         }
     }
     func switchPane() { guard split else { return }; active = 1 - active; focusPane() }

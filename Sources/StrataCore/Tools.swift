@@ -38,7 +38,7 @@ public enum Archive {
         // ditto, as Finder uses, because tar drops tags and resource forks from a zip.
         var args = ["-c", "-k", "--sequesterRsrc"]
         let stage = dir.appendingPathComponent(".strata-partial-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: stage) }
+        defer { FileOps.discard(stage) }
         if items.count == 1 { args += ["--keepParent", first.path] }
         else {
             // Several items are gathered first (free on APFS). Two with one name both get in.
@@ -60,6 +60,11 @@ public enum Archive {
         defer { try? fm.removeItem(at: temp) }
         // ditto puts tags and resource forks back. Downloads go through tar, which passes the quarantine flag on to what it unpacks.
         let own = archive.pathExtension.lowercased() == "zip" && getxattr(archive.path, "com.apple.quarantine", nil, 0, 0, 0) < 0
+        // ditto does not notice damage. Reading the whole archive through tar checks every file in it.
+        if own {
+            let t = try Shell.run("/usr/bin/tar", ["-cf", "/dev/null", "@" + archive.path])
+            guard t.status == 0 else { throw FileOpError("This archive is damaged or can’t be read. \(t.err)") }
+        }
         var r = try Shell.run(own ? "/usr/bin/ditto" : "/usr/bin/tar", own ? ["-x", "-k", archive.path, temp.path] : ["-xf", archive.path, "-C", temp.path])
         if own, r.status != 0 {
             try fm.removeItem(at: temp); try fm.createDirectory(at: temp, withIntermediateDirectories: false)

@@ -28,6 +28,10 @@ make app                           # signed release build in build/Strata.app
 
 **One way to change a file.** Views call `Actions`, which calls `FileOps` on a background task. Every operation returns an `UndoRecord`, and undoing returns the record that redoes it. Never call `FileManager` to change something from a view.
 
+**Quitting waits.** An operation without a progress row must count itself in `AppState.working`, or quitting and updates can interrupt it.
+
+**Never act on what can not be seen.** After an `await`, do not read `w.tab` again to set a selection: capture the tab first and check the person has not moved on. Rows in the palette must match the text typed.
+
 **Nothing is overwritten in place.** A copy is written to a `.strata-partial-*` name beside its destination and renamed when complete. A file being replaced goes to the Trash first, so undo can bring it back. A move between disks removes the original only after the copy is finished.
 
 **AI proposes, the person decides.** A provider returns JSON that becomes a `FilePlan`. Each step is checked against the folder: names that do not exist, paths that leave the folder and clashes are refused. The person ticks what to apply, trash steps start unticked, and the plan then runs through `FileOps` like anything else.

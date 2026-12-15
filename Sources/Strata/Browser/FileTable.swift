@@ -224,7 +224,7 @@ struct FileTable: NSViewRepresentable {
             return target(item).map { Interaction.drop(info, on: $0, p.window) } ?? false
         }
         func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, willBeginAt pt: NSPoint, forItems: [Any]) { view.isDragging = true; Interaction.dragging = true }
-        func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, operation: NSDragOperation) { view.isDragging = false; Interaction.dragging = false }
+        func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, operation: NSDragOperation) { view.isDragging = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Interaction.dragging = false } }
     }
 
     final class Outline: NSOutlineView {

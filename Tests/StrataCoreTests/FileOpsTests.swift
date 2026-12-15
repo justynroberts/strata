@@ -264,4 +264,24 @@ final class FileOpsTests: TempCase {
         let r = try Archive.extract(safe, in: folder("out2"))
         XCTAssertGreaterThan(getxattr(r.produced[0].path, "com.apple.quarantine", nil, 0, 0, 0), 0)
     }
+
+    func testDamagedZipIsRefused() throws {
+        let z = dir.appendingPathComponent("z.zip")
+        let py = "import zipfile,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('a.txt','MARKMARKMARK')\nz.close()\nb=bytearray(open(sys.argv[1],'rb').read())\nb[b.index(b'MARKMARK')]^=1\nopen(sys.argv[1],'wb').write(b)"
+        XCTAssertEqual(try Shell.run("/usr/bin/python3", ["-c", py, z.path]).status, 0)
+        XCTAssertThrowsError(try Archive.extract(z, in: folder("out"))); XCTAssertEqual(names("out"), [])
+    }
+    func testUndoOfABatchRenameNeverLeavesAHiddenFile() throws {
+        let a = file("a.txt", "mine")
+        let r = try BatchRename.apply([BatchRename.Change(url: a, newName: "b.txt")]); file("a.txt", "other")
+        let u = undo(r.record)
+        XCTAssertFalse(u.errors.isEmpty); XCTAssertEqual(names(), ["a.txt", "b.txt"]); XCTAssertEqual(read("b.txt"), "mine")
+        try fm.removeItem(at: a)
+        XCTAssertEqual(undo(UndoRecord(label: "", steps: u.failed)).errors, []); XCTAssertEqual(names(), ["a.txt"]); XCTAssertEqual(read("a.txt"), "mine")
+    }
+    func testZippingALockedFileLeavesNothingBehind() throws {
+        let a = file("a.txt"), b = file("b.txt"); chflags(a.path, UInt32(UF_IMMUTABLE)); defer { chflags(a.path, 0) }
+        _ = try? Archive.zip([a, b], in: dir)
+        XCTAssertFalse(names().contains { $0.hasPrefix(".strata") })
+    }
 }

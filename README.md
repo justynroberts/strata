@@ -17,7 +17,7 @@ A two-pane file manager for the Mac, built to be used instead of Finder.
 
 ## Build
 
-Needs Xcode 26 and macOS 14 or later.
+Needs Xcode 26, macOS 14 or later and Apple silicon.
 
 ```bash
 make app

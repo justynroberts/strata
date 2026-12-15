@@ -95,6 +95,14 @@ public enum FileOps {
     /// Apps and document bundles are folders on disk, but one thing to the person.
     static func isPackage(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false }
 
+    /// Removes one of our own unfinished copies, even if it holds copies of locked files.
+    static func discard(_ u: URL) {
+        guard u.lastPathComponent.hasPrefix(".strata-partial-"), exists(u) else { return }
+        lchflags(u.path, 0)
+        for case let p as String in fm.enumerator(atPath: u.path) ?? .init() { lchflags(u.path + "/" + p, 0) }
+        try? fm.removeItem(at: u)
+    }
+
     static func isRealDirectory(_ url: URL) -> Bool {
         var st = stat()
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
@@ -238,7 +246,7 @@ public enum FileOps {
                 if let d = displaced { try result.record.steps.append(trashStep(d)) }
                 try fm.moveItem(at: temp, to: target)
             } catch {
-                try? fm.removeItem(at: temp)
+                discard(temp)
                 throw error
             }
             if move {
@@ -410,7 +418,22 @@ public enum FileOps {
                     try fm.moveItem(at: inTrash, to: original)
                     r.record.steps.append(.created(original)); r.produced.append(original)
                 }
-            } catch { r.errors.append(error.localizedDescription); r.failed.insert(step, at: 0) }
+            } catch {
+                r.errors.append(error.localizedDescription)
+                // Half way through undoing a batch rename the file has a hidden name. Give it a visible one again.
+                if case let .moved(_, hidden) = step, hidden.lastPathComponent.hasPrefix(".strata-rename-"),
+                   let k = r.record.steps.lastIndex(where: { if case let .moved(_, t) = $0 { return t == hidden }; return false }),
+                   case let .moved(shown, _) = r.record.steps[k] {
+                    let back = uniqueURL(shown)
+                    if Darwin.rename(hidden.path, back.path) == 0 {
+                        r.record.steps.remove(at: k)
+                        if back == shown { r.failed.insert(contentsOf: [step, .moved(from: hidden, to: shown)], at: 0) }
+                        else { r.errors.append("It is now called “\(back.lastPathComponent)”.") }
+                        continue
+                    }
+                }
+                r.failed.insert(step, at: 0)
+            }
         }
         return r
     }

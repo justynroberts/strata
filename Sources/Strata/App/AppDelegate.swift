@@ -42,17 +42,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         #endif
     }
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows v: Bool) -> Bool { if !v { newWindow(nil) }; return true }
+    /// An undo or a trip to the Trash is short, and stopping half way would be worse than waiting.
+    private func quitWhenIdle() {
+        if AppState.shared.working == 0 { NSApp.reply(toApplicationShouldTerminate: true) }
+        else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.quitWhenIdle() } }
+    }
+    func applicationWillTerminate(_ n: Notification) { Updater.shared.reopenIfUpdated() }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
         current?.saveSession()
         let jobs = AppState.shared.jobs
-        guard !jobs.isEmpty else { return .terminateNow }
+        guard !jobs.isEmpty else { if AppState.shared.idle { return .terminateNow }; quitWhenIdle(); return .terminateLater }
         let al = NSAlert(); al.messageText = "\(Fmt.count(jobs.count, "job")) still running"; al.informativeText = "Quitting stops it. Files already copied stay where they are."
         al.addButton(withTitle: "Keep Going"); al.addButton(withTitle: "Quit Anyway")
         if al.runModal() == .alertFirstButtonReturn { return .terminateCancel }
         jobs.forEach { $0.job.cancel() }
         // Let each job remove its half-written file before the process goes.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.reply(toApplicationShouldTerminate: true) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.quitWhenIdle() }
         return .terminateLater
     }
 

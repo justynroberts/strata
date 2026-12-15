@@ -92,7 +92,7 @@ struct IconGrid: NSViewRepresentable {
         func item(at i: Int) -> FileItem? { items.indices.contains(i) ? items[i] : nil }
 
         func collectionView(_ c: NSCollectionView, draggingSession s: NSDraggingSession, willBeginAt pt: NSPoint, forItemsAt i: Set<IndexPath>) { Interaction.dragging = true }
-        func collectionView(_ c: NSCollectionView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, dragOperation o: NSDragOperation) { Interaction.dragging = false }
+        func collectionView(_ c: NSCollectionView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, dragOperation o: NSDragOperation) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Interaction.dragging = false } }
         func collectionView(_ c: NSCollectionView, numberOfItemsInSection s: Int) -> Int { items.count }
         func collectionView(_ c: NSCollectionView, itemForRepresentedObjectAt i: IndexPath) -> NSCollectionViewItem {
             let t = c.makeItem(withIdentifier: .init("tile"), for: i) as! Tile
