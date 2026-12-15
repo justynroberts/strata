@@ -14,14 +14,22 @@ public struct Vault: Sendable {
 /// otherwise any program on the Mac could run the helper and be handed a saved password.
 final class Questions: @unchecked Sendable {
     let path: String
-    private let host: String, vault: Vault, dir: String, trusted: @Sendable () -> Bool
+    private let host: String, vault: Vault, dir: String, settings: @Sendable () -> Settings, genuine: @Sendable (audit_token_t, pid_t) -> Bool
     private let lock = NSLock()
-    private var root: pid_t = 0, asked: [pid_t: Set<String>] = [:], used: Set<String> = [], fresh: [String: String] = [:], clients: Set<Int32> = []
+    private var root: pid_t = 0, asked: [pid_t: Set<String>] = [:], used: Set<String> = [], fresh: [String: (secret: String, ours: Bool)] = [:], clients: Set<Int32> = []
     private var source: DispatchSourceRead?
 
-    /// `trusted` says whether ssh is really checking who the server is. Without that, a saved password could go to anyone.
-    init(host: String, vault: Vault, trusted: @escaping @Sendable () -> Bool) throws {
-        self.host = host; self.vault = vault; self.trusted = trusted
+    /// What ssh's own settings for this server allow.
+    struct Settings: Sendable, Equatable {
+        /// ssh checks who the server is. Without that, a saved password could go to anyone.
+        var checksServer: Bool
+        /// The settings start no other program. One that ssh starts looks much like the helper ssh starts.
+        var runsNothing: Bool
+    }
+    /// `genuine` says whether a caller is this app's helper, started by ssh. Tests have stand-ins for both.
+    init(host: String, vault: Vault, settings: @escaping @Sendable () -> Settings,
+         genuine: @escaping @Sendable (audit_token_t, pid_t) -> Bool = { CodeIdentity.isThisApp($0) && CodeIdentity.isSSH($1) }) throws {
+        self.host = host; self.vault = vault; self.settings = settings; self.genuine = genuine
         dir = NSTemporaryDirectory() + "strata-" + UUID().uuidString.prefix(8); path = dir + "/s"
         guard mkdir(dir, 0o700) == 0 else { throw FileOpError("Strata couldn’t prepare to sign in.") }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -40,11 +48,22 @@ final class Questions: @unchecked Sendable {
         source = s; s.resume()
     }
     func launched(_ pid: pid_t) { lock.withLock { root = pid } }
+    var hasAnswered: Bool { lock.withLock { !used.isEmpty || !fresh.isEmpty } }
+    enum Outcome { case signedIn(methods: Set<String>), refused, stopped }
     /// Nothing is kept until it has worked, and what was kept and didn't work is dropped. Servers often hang up instead of
     /// asking twice, so a wrong one would otherwise be sent every time until the account locked.
-    func finish(_ ok: Bool) {
+    func finish(_ o: Outcome) {
         let (u, f) = lock.withLock { defer { used = []; fresh = [:] }; return (used, fresh) }
-        if ok { for (q, s) in f { vault.set(host, q, s) } } else { for q in u { vault.set(host, q, nil) } }
+        switch o {
+        case let .signedIn(methods):
+            // A wrong password can be followed by some other way in, so keep only what was the way in.
+            for (q, s) in f {
+                let way: Set<String> = q.hasPrefix("Enter passphrase") ? ["publickey"] : ["password", "keyboard-interactive"]
+                if !s.ours || !methods.isDisjoint(with: way) { vault.set(host, q, s.secret) }
+            }
+        case .refused: for q in u { vault.set(host, q, nil) }
+        case .stopped: break
+        }
     }
     func close() {
         let s = lock.withLock { () -> DispatchSourceRead? in defer { source = nil }; for c in clients { shutdown(c, SHUT_RDWR) }; return source }
@@ -53,16 +72,16 @@ final class Questions: @unchecked Sendable {
     deinit { close() }
 
     private func serve(_ c: Int32) {
-        var peer: pid_t = 0, n = socklen_t(MemoryLayout<pid_t>.size)
-        guard getsockopt(c, SOL_LOCAL, LOCAL_PEERPID, &peer, &n) == 0, peer > 0 else { return }
+        guard let who = CodeIdentity.peer(c), case let peer = CodeIdentity.pid(who), peer > 0 else { return }
         // The helper can be quicker than the line that notes which ssh was launched.
         for _ in 0..<100 where lock.withLock({ root == 0 }) { usleep(10_000) }
         let mine = lock.withLock { root }, ssh = Self.parent(peer)
-        guard mine > 0, ssh > 1, Self.descends(ssh, from: mine), let q = Self.hear(c), let question = q.first else { return }
+        guard mine > 0, ssh > 1, Self.descends(ssh, from: mine), genuine(who, ssh), let q = Self.hear(c), let question = q.first else { return }
 
         let passphrase = question.hasPrefix("Enter passphrase for key ")
         // A passphrase stays on this Mac. A password is sent, so it must be our own server asking and ssh must know it is.
-        let keepable = passphrase || (Self.asksForPassword(question) && ssh == mine && trusted())
+        let password = Self.asksForPassword(question) && ssh == mine, rules = passphrase || password ? settings() : Settings(checksServer: false, runsNothing: false)
+        let keepable = rules.runsNothing && (passphrase || (password && rules.checksServer))
         let again = lock.withLock { !asked[ssh, default: []].insert(question).inserted }
         if again {
             lock.withLock { _ = used.remove(question); fresh[question] = nil }
@@ -72,7 +91,7 @@ final class Questions: @unchecked Sendable {
             Self.tell(c, ["answer", s]); return
         }
         Self.tell(c, ["dialog", again ? "again" : "", keepable ? "keep" : ""])
-        if let r = Self.hear(c), r.count == 2, r[0] == "keep", keepable, !r[1].isEmpty { lock.withLock { fresh[question] = r[1] } }
+        if let r = Self.hear(c), r.count == 2, r[0] == "keep", keepable, !r[1].isEmpty { lock.withLock { fresh[question] = (r[1], ssh == mine) } }
     }
 
     /// "me@host's password:" or a server's own "(me@host) Password:". Codes and new passwords are different every time.
@@ -125,6 +144,8 @@ public final class QuestionsClient: @unchecked Sendable {
         guard fd >= 0, var a = Questions.address(path) else { return nil }
         Questions.quiet(fd)
         guard withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }) == 0 else { return nil }
+        // Something else could have put its own socket there, to be told what is typed.
+        guard let who = CodeIdentity.peer(fd), CodeIdentity.isThisApp(who) else { return nil }
     }
     public func ask(_ question: String) -> Reply? {
         Questions.tell(fd, [question])

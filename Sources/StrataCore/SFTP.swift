@@ -78,7 +78,7 @@ public final class SFTP: @unchecked Sendable {
     private final class Waiter { let sem = DispatchSemaphore(value: 0); var type: UInt8 = 0; var data = Data(); var slow = false }
     private let process = Process(), toServer = Pipe(), fromServer = Pipe(), errors = Pipe()
     private let lock = NSLock(), writing = NSLock()
-    private var waiting: [UInt32: Waiter] = [:], next: UInt32 = 1, dead = false, said = Data(), garbled = false, stalled = false
+    private var waiting: [UInt32: Waiter] = [:], next: UInt32 = 1, dead = false, said = Data(), garbled = false, stalled = false, stopped = false
     private var heard = DispatchTime.now().uptimeNanoseconds, patience = 300.0, watchdog: DispatchSourceTimer?
     /// Names exactly as the server spells them. macOS rewrites accented letters in paths, and Linux would then not know the file.
     private var spelled: [String: Data?] = [:]
@@ -95,7 +95,9 @@ public final class SFTP: @unchecked Sendable {
         #endif
         var a = ["/usr/bin/ssh"] + extra
         a += ["-e", "none", "-oConnectTimeout=20", "-oServerAliveInterval=15", "-oServerAliveCountMax=3", "-oRequestTTY=no", "-oRemoteCommand=none",
-              "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no"]
+              "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no",
+              // So that ssh says how it signed in.
+              "-oLogLevel=VERBOSE"]
         if let p = t.port { a += ["-p", "\(p)"] }
         // Only the chosen key: servers hang up after a few wrong ones.
         if let k = key { a += ["-oIdentityFile=\"\(k)\"", "-oIdentitiesOnly=yes"] }
@@ -107,29 +109,39 @@ public final class SFTP: @unchecked Sendable {
         let command = try Self.ssh(host, key: key)
         var env = ProcessInfo.processInfo.environment, q: Questions?
         if let a = askpass, let v = vault {
-            let made = try Questions(host: host, vault: v) { Self.checksIdentity(command) }
+            let made = try Questions(host: host, vault: v, settings: { Self.settings(command) })
             env["SSH_ASKPASS"] = a; env["SSH_ASKPASS_REQUIRE"] = "force"; env["STRATA_ASKPASS"] = made.path; env["STRATA_ASKPASS_HOST"] = host
             q = made
         }
         try self.init(command: command, environment: env, questions: q)
     }
-    /// Some people switch host key checking off for local addresses. Then anything at that address could be the server.
-    static func checksIdentity(_ command: [String]) -> Bool {
+    /// Asks ssh what it would do for this server.
+    static func settings(_ command: [String]) -> Questions.Settings {
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: command[0]); p.arguments = Array(command.dropFirst().dropLast(4)) + ["-G", "--", command[command.count - 2]]
         p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
+        guard (try? p.run()) != nil else { return settings(text: "") }
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
-        return p.terminationStatus == 0 && checksIdentity(settings: text)
+        return settings(text: p.terminationStatus == 0 ? text : "")
     }
-    static func checksIdentity(settings: String) -> Bool {
-        var strict = false, known = false
-        for l in settings.split(whereSeparator: \.isNewline) {
+    static func settings(text: String) -> Questions.Settings {
+        var strict = false, known = false, quiet = !text.isEmpty
+        for l in text.split(whereSeparator: \.isNewline) {
             let w = l.split(separator: " ").map(String.init); guard w.count > 1 else { continue }
-            if w[0] == "stricthostkeychecking" { strict = !["no", "off", "false"].contains(w[1]) }
-            if w[0] == "userknownhostsfile" { known = w[1] != "/dev/null" && w[1] != "none" }
+            switch w[0] {
+            // Some people switch this off for local addresses. Then anything at that address could be the server.
+            case "stricthostkeychecking": strict = !["no", "off", "false"].contains(w[1])
+            case "userknownhostsfile": known = w[1] != "/dev/null" && w[1] != "none"
+            case "proxycommand", "knownhostscommand": if w[1] != "none" { quiet = false }
+            default: break
+            }
         }
-        return strict && known
+        return .init(checksServer: strict && known, runsNothing: quiet)
+    }
+    /// The ways in that ssh says worked, from its own messages.
+    static func methods(_ said: String) -> Set<String> {
+        Set(said.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("Authenticated ") }.compactMap { l in
+            l.components(separatedBy: "using \"").dropFirst().first?.components(separatedBy: "\"").first })
     }
     init(command: [String], environment: [String: String]? = nil, questions q: Questions? = nil) throws {
         questions = q
@@ -159,10 +171,18 @@ public final class SFTP: @unchecked Sendable {
             lock.withLock { patience = Self.patience }
             // Anything but a full path would change which server the address names.
             if case let h = try realpath("."), h.hasPrefix("/") { home = h }
-            questions?.finish(true); questions?.close()
-        } catch { questions?.finish(false); close(); throw error }
+            finishQuestions(); questions?.close()
+        } catch { finishQuestions(); close(); throw error }
     }
     deinit { close() }
+    private func finishQuestions() {
+        guard let q = questions, q.hasAnswered else { return }
+        // ssh says it on another pipe, which can be read a moment later than the first answer from the server.
+        var m = Set<String>()
+        for _ in 0..<50 { m = lock.withLock { Self.methods(String(decoding: said, as: UTF8.self)) }; if !m.isEmpty || !process.isRunning { break }; usleep(20_000) }
+        if m.isEmpty { m = lock.withLock { Self.methods(String(decoding: said, as: UTF8.self)) } }
+        q.finish(!m.isEmpty ? .signedIn(methods: m) : lock.withLock { stopped } ? .stopped : .refused)
+    }
     /// How long a server may say nothing while something is being waited for. Slow is fine; silent is not.
     nonisolated(unsafe) static var patience = 45.0
     var silentFor: Double { lock.withLock { waiting.isEmpty ? 0 : Double(DispatchTime.now().uptimeNanoseconds - heard) / 1e9 } }
@@ -171,6 +191,8 @@ public final class SFTP: @unchecked Sendable {
         guard silentFor > lock.withLock({ waiting.values.contains(where: \.slow) ? max(patience, 600) : patience }) else { return }
         lock.withLock { stalled = true }; close()
     }
+    /// The person gave up, which says nothing about whether a password was right.
+    func stop() { lock.withLock { stopped = true }; close() }
     public var isAlive: Bool { lock.withLock { !dead } }
     public func close() { watchdog?.cancel(); drop(); questions?.close(); if process.isRunning { process.terminate() } }
 
@@ -239,7 +261,7 @@ public final class SFTP: @unchecked Sendable {
         let (text, odd, quiet) = lock.withLock { (String(decoding: said, as: UTF8.self), garbled, stalled) }
         if quiet { return FileOpError("The server stopped answering.") }
         if odd { return FileOpError("The server printed text where files were expected. A shell startup file there may be writing something.") }
-        let last = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("@") && !$0.hasPrefix("Warning:") }.suffix(3).joined(separator: "\n")
+        let last = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("@") && !$0.hasPrefix("Warning:") && !$0.hasPrefix("Authenticated ") && !$0.hasPrefix("Transferred: ") && !$0.hasPrefix("Bytes per second: ") }.suffix(3).joined(separator: "\n")
         return FileOpError(last.isEmpty ? "The connection to the server was lost." : last)
     }
     private func write(_ d: Data) throws {
@@ -449,7 +471,7 @@ public final class SFTPPool: @unchecked Sendable {
         }
     }
     func current(_ host: String) -> SFTP? { lock.withLock { slots[host] }.flatMap { s in s.cond.withLock { s.c } } }
-    private func end(_ s: Slot) { s.cond.withLock { s.closed = true; return s.c }?.close() }
+    private func end(_ s: Slot) { let c = s.cond.withLock { s.closed = true; return s.c }; c?.stop() }
     /// Also gives up on a connection still being made.
     public func close(_ host: String) { lock.withLock { slots.removeValue(forKey: host) }.map(end) }
     public func closeAll() { for s in lock.withLock({ () -> [Slot] in defer { slots = [:] }; return Array(slots.values) }) { end(s) } }

@@ -5,7 +5,7 @@
 # Usage: scripts/sftp-check.sh [folder for screenshots]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SHOTS="${1:-}"
+SHOTS="${1:-}"; BIN="${STRATA_BIN:-.build/debug/Strata}"
 T="$(cd "$(mktemp -d)" && pwd -P)"; SUITE="strata.sftpcheck.$$"; export STRATA_KEYCHAIN="$SUITE"; PORT=$((20000 + RANDOM % 20000)); PID=
 trap '[ -n "$PID" ] && kill "$PID" 2>/dev/null; command rm -rf "$T"; defaults delete "$SUITE" >/dev/null 2>&1 || true; while security delete-generic-password -s "$SUITE" >/dev/null 2>&1; do :; done' EXIT
 A="$T/Here"; F="$T/Server"; mkdir -p "$A/Site/img" "$F/www/logs" "$T/k"; chmod 700 "$T/k"
@@ -90,5 +90,5 @@ echo "query "; echo "cmd connect"; echo "wait 1"; shot 24-connect; echo "closeui
 } > "$S"
 swift build 2>&1 | grep -E "error:" && exit 1
 # A program that isn't ssh must get nothing out of the helper.
-STRATA_ASKPASS="$T/none" .build/debug/Strata "Enter passphrase for key '$T/k/locked':" && { echo "FAIL the helper answered a stranger"; exit 1; }
-STRATA_ASKPASS_ANSWER= STRATA_ASKPASS_LOG="$T/asked" STRATA_SSH_CONFIG="$T/k/config" STRATA_DEFAULTS="$SUITE" STRATA_SCRIPT="$S" .build/debug/Strata
+STRATA_ASKPASS="$T/none" "$BIN" "Enter passphrase for key '$T/k/locked':" && { echo "FAIL the helper answered a stranger"; exit 1; }
+STRATA_ASKPASS_ANSWER= STRATA_ASKPASS_LOG="$T/asked" STRATA_SSH_CONFIG="$T/k/config" STRATA_DEFAULTS="$SUITE" STRATA_SCRIPT="$S" "$BIN"

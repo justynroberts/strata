@@ -382,7 +382,7 @@ final class RemoteTests: XCTestCase {
     final class Kept: @unchecked Sendable { var d: [String: String] = [:]; let l = NSLock(); var vault: Vault { Vault(get: { h, q in self.l.withLock { self.d[h + "|" + q] } }, set: { h, q, s in self.l.withLock { self.d[h + "|" + q] = s } }) } }
     /// Stands in for ssh: asks through a helper process, as ssh does, then signs in or hangs up.
     /// `type` is what the person types if a dialog appears. Each answer is checked against `right`.
-    func signIn(_ k: Kept, _ questions: [String], right: String, type: String, trusted: Bool = true, log: URL) throws {
+    func signIn(_ k: Kept, _ questions: [String], right: String, type: String, rules: Questions.Settings = .init(checksServer: true, runsNothing: true), way: String = "password", drop: Bool = false, log: URL) throws {
         let helper = put(dir, "helper.py", """
         import socket,sys,base64 as b
         s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f=s.makefile('rw')
@@ -394,9 +394,9 @@ final class RemoteTests: XCTestCase {
         if r[0]=='answer': print(r[1])
         else: f.write(e('keep',sys.argv[3])); f.flush(); print(sys.argv[3])
         """)
-        let q = try Questions(host: "h", vault: k.vault) { trusted }
+        let q = try Questions(host: "h", vault: k.vault, settings: { rules }, genuine: { _, _ in true })
         let asks = questions.map { "a=$(exec /usr/bin/python3 -I '\(helper.path)' '\(q.path)' \"\($0)\" '\(type)' '\(log.path)') || exit 1" }.joined(separator: "\n")
-        try SFTP(command: ["/bin/sh", "-c", asks + "\n[ \"$a\" = '\(right)' ] || { echo denied >&2; exit 255; }\nexec /usr/libexec/sftp-server"], questions: q).connect()
+        try SFTP(command: ["/bin/sh", "-c", asks + "\n[ \"$a\" = '\(right)' ] || { echo denied >&2; exit 255; }\necho 'Authenticated to h ([::1]:22) using \"\(way)\".' >&2\n" + (drop ? "exit 1" : "exec /usr/libexec/sftp-server")], questions: q).connect()
     }
     func testPasswordsAreKeptOnlyWhenTheyWork() throws {
         let k = Kept(), log = dir.appendingPathComponent("log"), q = "me@h's password:"
@@ -409,14 +409,20 @@ final class RemoteTests: XCTestCase {
         // Asked twice: the first answer was wrong, and only the second is kept.
         k.d = ["h|" + q: "old"]; try signIn(k, [q, q], right: "new", type: "new", log: log); XCTAssertEqual(said(), "answer;dialog again keep;"); XCTAssertEqual(k.d, ["h|" + q: "new"])
         // Nothing is sent by itself where ssh isn't checking who the server is.
-        try signIn(k, [q], right: "typed", type: "typed", trusted: false, log: log); XCTAssertEqual(said(), "dialog  ;"); XCTAssertEqual(k.d, ["h|" + q: "new"])
+        try signIn(k, [q], right: "typed", type: "typed", rules: .init(checksServer: false, runsNothing: true), log: log); XCTAssertEqual(said(), "dialog  ;"); XCTAssertEqual(k.d, ["h|" + q: "new"])
+        // Nor where the settings start another program, which could be the one asking.
+        try signIn(k, [q], right: "typed", type: "typed", rules: .init(checksServer: true, runsNothing: false), log: log); XCTAssertEqual(said(), "dialog  ;")
+        // It was right, and the connection dropped afterwards: still right.
+        XCTAssertThrowsError(try signIn(k, [q], right: "new", type: "x", drop: true, log: log)); XCTAssertEqual(said(), "answer;"); XCTAssertEqual(k.d, ["h|" + q: "new"])
+        // Typed, but a key was what got in: not known to be right.
+        k.d = [:]; try signIn(k, [q], right: "maybe", type: "maybe", way: "publickey", log: log); XCTAssertEqual(k.d, [:]); _ = said(); k.d = ["h|" + q: "new"]
         // A code is different each time.
         try signIn(k, ["(me@h) Verification code:"], right: "123", type: "123", log: log); XCTAssertEqual(said(), "dialog  ;")
     }
     /// Another program that finds the socket, or runs the helper itself, gets nothing.
     func testStrangersGetNoAnswer() throws {
         let k = Kept(); k.d = ["h|me@h's password:": "secret"]
-        let q = try Questions(host: "h", vault: k.vault) { true }; defer { q.close() }
+        let q = try Questions(host: "h", vault: k.vault, settings: { .init(checksServer: true, runsNothing: true) }, genuine: { _, _ in true }); defer { q.close() }
         let ssh = try Process.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"]); defer { ssh.terminate() }
         q.launched(ssh.processIdentifier)
         let p = Process(), out = Pipe(); p.executableURL = URL(fileURLWithPath: "/usr/bin/python3"); p.standardOutput = out
@@ -425,9 +431,31 @@ final class RemoteTests: XCTestCase {
         XCTAssertFalse(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).contains(Data("secret".utf8).base64EncodedString())); XCTAssertNil(QuestionsClient(path: q.path)?.ask("me@h's password:"))
         XCTAssertEqual(k.d.count, 1)
     }
-    func testWhenAServerIsKnown() {
-        XCTAssertTrue(SFTP.checksIdentity(settings: "user me\nstricthostkeychecking ask\nuserknownhostsfile /a/known_hosts /b")); XCTAssertTrue(SFTP.checksIdentity(settings: "stricthostkeychecking accept-new\nuserknownhostsfile /a"))
-        for s in ["", "stricthostkeychecking false\nuserknownhostsfile /a", "stricthostkeychecking ask\nuserknownhostsfile /dev/null"] { XCTAssertFalse(SFTP.checksIdentity(settings: s)) }
+    /// A program that ssh starts for itself, such as a ProxyCommand, is not our helper.
+    func testOnlyThisAppsHelperIsAnswered() throws {
+        let k = Kept(); k.d = ["h|Enter passphrase for key 'k':": "secret"]
+        let q = try Questions(host: "h", vault: k.vault, settings: { .init(checksServer: true, runsNothing: true) }, genuine: { t, _ in CodeIdentity.isThisApp(t) }); defer { q.close() }
+        let p = Process(), out = Pipe(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.standardOutput = out
+        p.arguments = ["-c", "/usr/bin/python3 -I -c 'import socket,sys,base64; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.send(base64.b64encode(sys.argv[2].encode())+b\"\\n\"); sys.stdout.write(s.recv(99).decode())' '\(q.path)' \"Enter passphrase for key 'k':\"; true"]
+        try p.run(); q.launched(p.processIdentifier); p.waitUntilExit()
+        XCTAssertEqual(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), "")
+        XCTAssertFalse(CodeIdentity.isSSH(getpid()))
+    }
+    /// And the helper tells nothing to a socket that isn't ours.
+    func testHelperRefusesAnImpostor() throws {
+        let at = "/tmp/strata-\(UUID().uuidString.prefix(6))"; defer { unlink(at) }
+        let p = try Process.run(URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["-I", "-c", "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(20)", at]); defer { p.terminate() }
+        for _ in 0..<100 where !fm.fileExists(atPath: at) { usleep(50_000) }; usleep(100_000)
+        XCTAssertNil(QuestionsClient(path: at))
+        let q = try Questions(host: "h", vault: Kept().vault, settings: { .init(checksServer: true, runsNothing: true) }); defer { q.close() }
+        XCTAssertNotNil(QuestionsClient(path: q.path))
+    }
+    func testWhatTheSettingsAllow() {
+        let ok = "user me\nstricthostkeychecking ask\nuserknownhostsfile /a/known_hosts /b\nproxyjump hop"
+        XCTAssertEqual(SFTP.settings(text: ok), .init(checksServer: true, runsNothing: true))
+        for s in ["stricthostkeychecking false\nuserknownhostsfile /a", "stricthostkeychecking ask\nuserknownhostsfile /dev/null"] { XCTAssertEqual(SFTP.settings(text: s), .init(checksServer: false, runsNothing: true)) }
+        XCTAssertFalse(SFTP.settings(text: ok + "\nproxycommand /opt/tool %h").runsNothing); XCTAssertEqual(SFTP.settings(text: ""), .init(checksServer: false, runsNothing: false))
+        XCTAssertEqual(SFTP.methods("hi\nAuthenticated using \"publickey\" with partial success.\nAuthenticated to h ([1.2.3.4]:22) using \"password\".\n"), ["publickey", "password"])
         for q in ["me@codeberg.org's password:", "(me@h) Password:"] { XCTAssertTrue(Questions.asksForPassword(q)) }
         for q in ["(me@h) New password:", "(me@h) One-time password:", "(me@h) Code:", "Password:"] { XCTAssertFalse(Questions.asksForPassword(q)) }
     }

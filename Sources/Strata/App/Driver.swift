@@ -56,6 +56,8 @@ enum Driver {
         case "press":
             // The frontmost sheet's button, by title.
             func find(_ v: NSView) -> NSButton? { if let b = v as? NSButton, b.title == arg { return b }; return v.subviews.lazy.compactMap(find).first }
+            // A busy Mac can take seconds to put the question up.
+            for _ in 0..<100 where w.window?.sheets.first?.contentView.flatMap(find) == nil { try? await Task.sleep(for: .milliseconds(100)) }
             if let b = w.window?.sheets.first?.contentView.flatMap(find) { b.performClick(nil) } else { expect(false, line, "no such button") }
         case "drop":
             // "name,name > folder name", or "> ." for the folder itself. Goes through the list's real drop code.
