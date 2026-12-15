@@ -8,7 +8,10 @@ A two-pane file manager for the Mac, built to be used instead of Finder.
 - Folders show what is inside them: colour bands for each kind of file, sized by the space they take
 - ⌘K jumps to any folder or runs any command
 - Search by name or content, with filters such as `kind:image size:>10mb date:<7d`
-- Favourites, tags, recents, servers, git status
+- Save a search to the sidebar and run it again with a click
+- Folders on servers over SFTP, in either pane, with the same keys. Uses your ssh keys and `~/.ssh/config`
+- Shows which iCloud files are on this Mac, and downloads them or frees the space
+- Favourites, tags, recents, git status
 - Opens your terminal in the current folder (Ghostty, iTerm, Warp, kitty, WezTerm, Alacritty, Terminal)
 - Health: disk wear and temperature, processor, memory, battery, and space you can get back
 - Ask AI to sort or rename files. It proposes, you tick what to apply, and ⌘Z puts it back. Uses Claude with your own key, the model built into macOS, or Ollama
@@ -25,6 +28,8 @@ open build/Strata.app
 ```
 
 macOS keeps some folders private, the Trash among them. To let Strata show them, turn it on in System Settings under Privacy & Security, Full Disk Access.
+
+On a server there is no Trash: deleting or replacing a file there is permanent, and Strata asks first. Files you open from a server are read-only copies; to change one, copy it to your Mac and back.
 
 The F keys need `fn` unless "Use F1, F2, etc. keys as standard function keys" is on in Keyboard settings. The bar along the bottom of the window does the same things with a click.
 

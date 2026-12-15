@@ -20,7 +20,7 @@ enum Actions {
 
     static func finish(_ r: OpResult, _ w: WindowModel, said: String? = nil, select: Bool = true, before: Before? = nil) {
         app.push(r.record)
-        for win in app.windows { for p in win.panes { p.tab.load() } }
+        for win in app.windows { for p in win.panes { p.tab.reload() } }
         if select, !r.produced.isEmpty {
             let dirs = Set(r.produced.map { $0.deletingLastPathComponent().path })
             for p in w.panes where p.tab.path.map(dirs.contains) == true && before?.untouched(p.tab, w) != false {
@@ -28,7 +28,7 @@ enum Actions {
             }
         }
         if !r.errors.isEmpty { alert(w, r.errors.count == 1 ? "One item had a problem" : "\(r.errors.count) items had problems", r.errors.prefix(8).joined(separator: "\n")) }
-        else if let s = said, !r.record.steps.isEmpty { w.say(s, undo: true) }
+        else if let s = said, !r.record.steps.isEmpty || r.produced.contains(where: Remote.isRemote) || (r.record.label == "Move" && !r.produced.isEmpty) { w.say(s, undo: !r.record.steps.isEmpty) }
     }
 
     static func alert(_ w: WindowModel, _ title: String, _ text: String) {
@@ -59,12 +59,13 @@ enum Actions {
         }
         Task {
             var policy = ConflictPolicy.keepBoth
-            let clash = await Task.detached { FileOps.conflicts(top, in: dest) }.value
+            let clash = await onOwnThread { FileOps.conflicts(top, in: dest) }
             if !clash.isEmpty {
-                let dirs = clash.contains { u in (try? u.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])).map { $0.isDirectory == true && $0.isPackage != true } ?? false }
+                let dirs = Remote.isRemote(dest) || top.contains(where: Remote.isRemote) || clash.contains { u in (try? u.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])).map { $0.isDirectory == true && $0.isPackage != true } ?? false }
                 let what = clash.count == 1 ? "“\(clash[0].lastPathComponent)” is already in \(Fmt.name(dest.path))" : "\(clash.count) of these are already in \(Fmt.name(dest.path))"
                 let buttons = ["Keep Both"] + (dirs ? ["Merge"] : []) + ["Replace", "Skip", "Cancel"]
-                let pick = await confirm(w, what, dirs ? "Merge combines folders and replaces files with the same name. Anything replaced goes to the Trash." : "Anything replaced goes to the Trash.", buttons)
+                let after = Remote.isRemote(dest) ? "Anything replaced is deleted from the server for good." : "Anything replaced goes to the Trash."
+                let pick = await confirm(w, what, (dirs ? "Merge combines folders and replaces files with the same name. " : "") + after, buttons)
                 switch buttons.indices.contains(pick) ? buttons[pick] : "Cancel" {
                 case "Keep Both": policy = .keepBoth
                 case "Merge": policy = .merge
@@ -78,7 +79,7 @@ enum Actions {
             let run = RunningJob(job, detail: "to \(Fmt.name(dest.path))")
             app.start(run)
             let chosen = policy, before = Before(w)
-            let r = await Task.detached(priority: .userInitiated) { FileOps.transfer(top, to: dest, move: move, policy: chosen, job: job) }.value
+            let r = await onOwnThread { FileOps.transfer(top, to: dest, move: move, policy: chosen, job: job) }
             app.finish(run)
             finish(r, w, said: job.isCancelled ? "Stopped. \(Fmt.count(r.produced.count, "item")) already done." : "\(move ? "Moved" : "Copied") \(Fmt.count(r.produced.count, "item")) to \(Fmt.name(dest.path))", before: before)
             after?(r)
@@ -118,18 +119,39 @@ enum Actions {
         let pb = NSPasteboard.general, list = urls(pb)
         if !list.isEmpty {
             let cut = !app.cutPaths.isEmpty && app.cutChange == pb.changeCount
-            let here = cut ? list.filter(FileOps.exists) : list
-            transfer(here, to: dest, move: move || cut, w) { _ in
+            let here = cut ? list.filter { Remote.isRemote($0) || FileOps.exists($0) } : list
+            transfer(here, to: dest, move: move || cut, w) { r in
                 // Skipped and failed items stay cut. Anything copied in the meantime stays on the clipboard.
                 guard cut, app.cutChange == pb.changeCount else { return }
-                app.cutPaths = app.cutPaths.filter { FileOps.exists(URL(fileURLWithPath: $0)) }
+                app.cutPaths = app.cutPaths.filter { Remote.isRemote($0) ? !r.errors.isEmpty || r.produced.isEmpty : FileOps.exists(URL(fileURLWithPath: $0)) }
                 if app.cutPaths.isEmpty { pb.clearContents() }
             }
         } else if let png = pb.data(forType: .png) ?? pb.data(forType: .tiff).flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }) {
-            attempt(w) { finish(try FileOps.newFile(in: dest, name: "Pasted image.png", data: png), w, said: "Saved the copied image here") }
+            make(in: dest, w, said: "Saved the copied image here") { try FileOps.newFile(in: dest, name: "Pasted image.png", data: png) }
         } else if let s = pb.string(forType: .string), !s.isEmpty {
-            attempt(w) { finish(try FileOps.newFile(in: dest, name: "Pasted text.txt", data: Data(s.utf8)), w, said: "Saved the copied text here") }
+            make(in: dest, w, said: "Saved the copied text here") { try FileOps.newFile(in: dest, name: "Pasted text.txt", data: Data(s.utf8)) }
         }
+    }
+
+    /// Small changes are instant on a disk and happen at once. On a server they wait their turn off the main thread.
+    static func make(in dir: URL, _ w: WindowModel, said: String? = nil, _ work: @escaping @Sendable () throws -> OpResult, then: (@MainActor (OpResult) -> Void)? = nil) {
+        guard Remote.isRemote(dir) else { attempt(w) { let r = try work(); finish(r, w, said: said); then?(r) }; return }
+        let before = Before(w); app.working += 1
+        Task {
+            let r = await onOwnThread { Result { try work() } }
+            app.working -= 1
+            switch r {
+            case let .success(v): finish(v, w, said: said, before: before); then?(v)
+            case let .failure(e): alert(w, "That didn’t work", e.localizedDescription)
+            }
+        }
+    }
+
+    /// Puts the new item's name up for editing. After a wait for a server, only if nobody has started doing something else.
+    static func nameNew(_ r: OpResult, in t: BrowserTab, _ w: WindowModel) {
+        guard let u = r.produced.first else { return }
+        if Remote.isRemote(u), w.tab !== t || t.selection != [u.path] || w.sheet != nil || w.window?.firstResponder is NSText { return }
+        t.renaming = u.path
     }
 
     static func attempt(_ w: WindowModel, _ f: () throws -> Void) {
@@ -140,6 +162,7 @@ enum Actions {
 
     static func trash(_ files: [FileItem], _ w: WindowModel) {
         guard !files.isEmpty else { return }
+        if files.contains(where: \.isRemote) { deleteForever(files, w); return }
         let urls = files.map(\.url)
         let tab = w.tab, at = tab.path, gone = Set(files.map(\.path))
         let next = neighbour(of: files, in: tab)
@@ -161,10 +184,10 @@ enum Actions {
         guard !files.isEmpty else { return }
         Task {
             let what = files.count == 1 ? "“\(files[0].name)”" : Fmt.count(files.count, "item")
-            guard await confirm(w, "Delete \(what) for good?", "This skips the Trash and can’t be undone.", ["Delete", "Cancel"], destructive: true) == 0 else { return }
+            guard await confirm(w, "Delete \(what) for good?", files.contains(where: \.isRemote) ? "A server has no Trash, so this can’t be undone." : "This skips the Trash and can’t be undone.", ["Delete", "Cancel"], destructive: true) == 0 else { return }
             let urls = files.map(\.url)
             app.working += 1
-            let errors = await Task.detached { FileOps.delete(urls) }.value
+            let errors = await onOwnThread { FileOps.delete(urls) }
             app.working -= 1
             finish(OpResult(record: UndoRecord(label: ""), errors: errors), w)
             if errors.isEmpty { w.say("Deleted \(what)") }
@@ -177,7 +200,7 @@ enum Actions {
         guard let r = redo ? app.redoStack.popLast() : app.undoStack.popLast() else { return }
         app.undoing = true; app.working += 1
         Task {
-            let back = await Task.detached { FileOps.undo(r) }.value
+            let back = await onOwnThread { FileOps.undo(r) }
             app.undoing = false; app.working -= 1
             if !back.record.steps.isEmpty { if redo { app.undoStack.append(back.record) } else { app.redoStack.append(back.record) } }
             // What failed can be tried once more, for example after making room on the disk.
@@ -185,7 +208,7 @@ enum Actions {
                 var again = UndoRecord(label: r.label, steps: back.failed); again.retried = true
                 if redo { app.redoStack.append(again) } else { app.undoStack.append(again) }
             }
-            for win in app.windows { for p in win.panes { p.tab.load() } }
+            for win in app.windows { for p in win.panes { p.tab.reload() } }
             if back.errors.isEmpty { w.say("\(redo ? "Redid" : "Undid") \(r.label)") }
             else { alert(w, "Some of that couldn’t be \(redo ? "redone" : "undone")", back.errors.prefix(8).joined(separator: "\n")) }
         }
@@ -194,8 +217,68 @@ enum Actions {
     // MARK: Opening
 
     static func open(_ files: [FileItem], _ w: WindowModel) {
-        if files.count == 1, let f = files.first, f.isBrowsable { w.tab.go(.folder(f.isSymlink ? f.url.resolvingSymlinksInPath().path : f.path)); return }
-        for f in files.prefix(40) { if f.isBrowsable { w.pane.open(.folder(f.path)) } else { NSWorkspace.shared.open(f.url) } }
+        if files.count == 1, let f = files.first, f.isBrowsable { w.tab.go(.folder(f.isSymlink && !f.isRemote ? f.url.resolvingSymlinksInPath().path : f.path)); return }
+        let far = files.filter { $0.isRemote && !$0.isBrowsable }
+        if !far.isEmpty { openCopies(far, w) }
+        for f in files.prefix(40) { if f.isBrowsable { w.pane.open(.folder(f.path)) } else if !f.isRemote { NSWorkspace.shared.open(f.url) } }
+    }
+
+    /// Files on a server open as copies. They are locked, because edits to them would never reach the server.
+    static func openCopies(_ files: [FileItem], _ w: WindowModel) {
+        let urls = files.prefix(10).map(\.url), job = FileJob(label: "Opening \(files.count == 1 ? files[0].name : Fmt.count(urls.count, "file"))"), run = RunningJob(job, detail: "")
+        app.start(run)
+        Task {
+            let r = await onOwnThread { () -> Result<OpResult, Error> in
+                Result {
+                    let d = FileManager.default.temporaryDirectory.appendingPathComponent("Strata opened/\(UUID().uuidString)")
+                    try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+                    return FileOps.copiesToRead(urls, in: d, job: job)
+                }
+            }
+            app.finish(run)
+            switch r {
+            case let .success(v):
+                if job.isCancelled { return }
+                for u in v.produced { NSWorkspace.shared.open(u) }
+                if v.errors.isEmpty { w.say("Opened a copy to read. To change it, copy it to this Mac first.") } else { alert(w, "That didn’t open", v.errors.joined(separator: "\n")) }
+            case let .failure(e): alert(w, "That didn’t open", e.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: Cloud
+
+    static func cloud(_ files: [FileItem], download: Bool, _ w: WindowModel) {
+        let urls = files.filter { download ? $0.cloud == .away : $0.cloud == .here }.map(\.url)
+        guard !urls.isEmpty else { return }
+        Task {
+            let errors = await Task.detached { urls.compactMap { u -> String? in
+                do { if download { try FileManager.default.startDownloadingUbiquitousItem(at: u) } else { try FileManager.default.evictUbiquitousItem(at: u) }; return nil }
+                catch { return "\(u.lastPathComponent): \(error.localizedDescription)" }
+            } }.value
+            for win in app.windows { for p in win.panes { p.tab.reload() } }
+            if errors.isEmpty { w.say(download ? "Downloading \(Fmt.count(urls.count, "item"))" : "Removed the download of \(Fmt.count(urls.count, "item")). \(urls.count == 1 ? "It is" : "They are") still in the cloud.") }
+            else { alert(w, download ? "Some of that couldn’t be downloaded" : "Some downloads couldn’t be removed", errors.prefix(8).joined(separator: "\n")) }
+        }
+    }
+
+    // MARK: Searches
+
+    static func ask(_ w: WindowModel, _ title: String, _ value: String, _ button: String, _ done: @escaping @MainActor (String) -> Void) {
+        let a = NSAlert(), f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        a.messageText = title; f.stringValue = value; a.accessoryView = f; a.window.initialFirstResponder = f
+        a.addButton(withTitle: button); a.addButton(withTitle: "Cancel")
+        guard let win = w.window else { return }
+        a.beginSheetModal(for: win) { r in
+            let n = f.stringValue.trimmingCharacters(in: .whitespaces)
+            if r == .alertFirstButtonReturn, !n.isEmpty { MainActor.assumeIsolated { done(n) } }
+        }
+    }
+    static func saveSearch(_ w: WindowModel) {
+        let t = w.tab
+        guard !t.query.isEmpty, let p = t.path, !t.isRemote else { return }
+        let q = t.query, s = t.scope.rawValue
+        ask(w, "Name this search", q, "Save") { n in app.searches.append(SavedSearch(name: n, query: q, scope: s, folder: p)); w.say("Saved “\(n)” in the sidebar") }
     }
 
     static let terminals: [(name: String, id: String)] = [
@@ -241,6 +324,6 @@ enum Actions {
             if on { t.append(tag) }
             attempt(w) { try (f.url as NSURL).setResourceValue(t, forKey: .tagNamesKey) }
         }
-        for p in w.panes { p.tab.load() }
+        for p in w.panes { p.tab.reload() }
     }
 }

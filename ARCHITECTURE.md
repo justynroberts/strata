@@ -11,6 +11,7 @@ swift test                         # core tests
 swift test --filter FileOpsTests   # one suite; add /testName for one test
 make ui-check                      # drives the real app against a throwaway folder
 scripts/ui-check.sh /tmp/shots     # the same, saving a screenshot of each screen
+scripts/sftp-check.sh              # the same, against a temporary ssh server on this Mac
 make app                           # signed release build in build/Strata.app
 ```
 
@@ -38,6 +39,10 @@ make app                           # signed release build in build/Strata.app
 
 **Colour means a kind of file.** `FileKind` to colour is in `Theme`. Sizes by kind come from `FolderScanner` through `StatsStore`.
 
+**Servers are folders with impossible paths.** A folder on a server is `/sftp:/host/path`, which can't exist on a Mac, so code that forgets to ask `Remote.isRemote` finds nothing rather than a local file. `FileOps` sends those paths to `RemoteOps`. Listing one can block for as long as a password prompt, so never do it on the main thread. Commands that touch files directly belong in `Cmd.localOnly`.
+
+**Only the outermost transfer finishes a job.** A finished `FileJob` ignores Cancel, so a helper that calls `finish()` early makes the rest uncancellable.
+
 ## Things that will catch you out
 
 - No SwiftPM resources. They generate `Bundle.module`, which holds this machine's `.build` path and crashes elsewhere. `scripts/bundle.sh` copies files in, and fails if the app contains a local path.
@@ -55,3 +60,9 @@ make app                           # signed release build in build/Strata.app
 `Updater` asks GitHub for the latest release of the repo named in `StrataUpdateRepo` (written by `bundle.sh`), on launch and hourly. The repo must be public, because GitHub answers 404 for a private one and the app treats that as "nothing published". A debug build has no repo set and never checks.
 
 An update is installed only if it has this app's identifier, the same signing team, a notarisation macOS accepts and the version the release claims. `scripts/release.sh` is the only thing that publishes; building never does.
+
+## SFTP
+
+`SFTP.swift` speaks protocol version 3 over `/usr/bin/ssh -s host sftp`. Doing it through the Mac's ssh means keys, agents, jump hosts and known hosts work without any code here. When ssh needs a password it runs Strata itself as `SSH_ASKPASS` (`main.swift` checks `STRATA_ASKPASS` before anything else); nothing is stored.
+
+macOS decomposes accented letters in URL paths and Linux servers compare bytes, so a connection remembers each name exactly as the server spelled it (`spelled`). Uploads go to a hidden name and are renamed into place. Downloads land in a `.strata-partial-` folder and then go through the ordinary local transfer, which gives them the same conflict rules and undo.

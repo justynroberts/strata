@@ -82,6 +82,7 @@ enum Artwork {
     /// Instant icon. File types share one; apps have their own.
     static func icon(_ f: FileItem, size: CGFloat) -> NSImage {
         if f.isBrowsable { return folder(size, path: f.path, stats: StatsStore.shared.stats[f.path]) }
+        if f.isRemote { return remoteIcon(f) }
         let key = (f.isPackage || f.ext.isEmpty ? f.path : "ext:" + f.ext.lowercased()) as NSString
         if let i = typeIcons.object(forKey: key) { return i }
         let i = NSWorkspace.shared.icon(forFile: f.path)
@@ -89,8 +90,16 @@ enum Artwork {
         return i
     }
 
+    /// There is no file here to ask about, so the name decides.
+    private static func remoteIcon(_ f: FileItem) -> NSImage {
+        let k = "ext:" + f.ext.lowercased() as NSString
+        if let i = typeIcons.object(forKey: k) { return i }
+        let i = NSWorkspace.shared.icon(for: UTType(filenameExtension: f.ext) ?? .data)
+        typeIcons.setObject(i, forKey: k); return i
+    }
+    /// Not for files on a server or only in the cloud: drawing one would download it.
     static func wantsThumb(_ f: FileItem) -> Bool {
-        !f.isDirectory && f.size > 0 && (f.kind == .image || f.kind == .video || f.kind == .document || f.kind == .audio)
+        !f.isRemote && f.cloud != .away && !f.isDirectory && f.size > 0 && (f.kind == .image || f.kind == .video || f.kind == .document || f.kind == .audio)
     }
     private static func key(_ f: FileItem, _ size: CGFloat) -> NSString { "\(f.path)|\(f.modified.timeIntervalSince1970)|\(Int(size))" as NSString }
     private static func bucket(_ s: CGFloat) -> CGFloat { [20, 64, 128, 256, 512].first { $0 >= s } ?? 512 }
@@ -111,6 +120,13 @@ enum Artwork {
         return req
     }
     static func cancel(_ r: QLThumbnailGenerator.Request?) { if let r { QLThumbnailGenerator.shared.cancel(r) } }
+
+    /// Only what needs attention gets a mark; a file that is here looks like any other.
+    static func cloudBadge(_ c: FileItem.Cloud?) -> NSImage? {
+        let n: String
+        switch c { case .away: n = "icloud.and.arrow.down"; case .downloading: n = "arrow.down.circle"; case .uploading: n = "icloud.and.arrow.up"; default: return nil }
+        return NSImage(systemSymbolName: n, accessibilityDescription: c?.title)?.withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+    }
 
     static let typeNames = NSCache<NSString, NSString>()
     static func typeName(_ f: FileItem) -> String {

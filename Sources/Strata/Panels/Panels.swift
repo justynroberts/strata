@@ -36,7 +36,10 @@ struct Inspector: View {
         let stats = StatsStore.shared.stats[f.path]
         Group {
             if f.isBrowsable { Image(nsImage: Artwork.folder(148, path: f.path, stats: stats)).frame(maxWidth: .infinity) }
-            else { Preview(url: f.url).frame(height: 190) }
+            else if f.isRemote || f.cloud == .away {
+                Image(nsImage: Artwork.icon(f, size: 96)).resizable().scaledToFit().frame(width: 96, height: 96).frame(maxWidth: .infinity)
+                if f.cloud == .away { Button("Download") { Actions.cloud([f], download: true, w) }.buttonStyle(SolidButton()).frame(maxWidth: .infinity) }
+            } else { Preview(url: f.url).frame(height: 190) }
         }
         Text(f.name).font(.system(size: 15, weight: .semibold)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         if f.isBrowsable {
@@ -50,10 +53,12 @@ struct Inspector: View {
         VStack(spacing: 7) {
             row("Kind", Artwork.typeName(f))
             if f.isBrowsable, let s = stats { row("Size", Fmt.bytes(s.bytes)); row("Holds", "\(Fmt.count(s.files, "file")), \(Fmt.count(s.folders, "folder"))") } else if !f.isBrowsable { row("Size", "\(Fmt.bytes(f.size)) (\(f.size.formatted()) bytes)") }
-            row("Modified", Fmt.date(f.modified)); row("Created", Fmt.date(f.created))
+            row("Modified", Fmt.date(f.modified)); if !f.isRemote { row("Created", Fmt.date(f.created)) }
+            if let c = f.cloud { row("Cloud", c.title) }
             ForEach(facts, id: \.0) { row($0.0, $0.1) }
             row("Where", Fmt.path(f.url.deletingLastPathComponent().path))
         }
+        if !f.isRemote {
         HStack(spacing: 4) {
             ForEach(Interaction.tagNames, id: \.self) { n in
                 let on = f.tags.contains(n)
@@ -62,7 +67,8 @@ struct Inspector: View {
                 }.buttonStyle(.plain).help(on ? "Remove \(n)" : "Tag \(n)").accessibilityLabel("Tag \(n)").accessibilityAddTraits(on ? .isSelected : [])
             }
         }
-        if !f.isDirectory {
+        }
+        if !f.isDirectory, !f.isRemote {
             if let s = sum { Text(s).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.text2).textSelection(.enabled) }
             else { Button("SHA-256") { let u = f.url; sum = "Working…"; Task { let r = await Task.detached { (try? Checksum.sha256(u)) ?? "This file couldn’t be read." }.value; if w.tab.selected.first?.url == u { sum = r } } }.buttonStyle(SolidButton()) }
         }
@@ -85,6 +91,7 @@ struct Inspector: View {
     }
     static func read(_ f: FileItem) async -> [(String, String)] {
         var o: [(String, String)] = []
+        if f.isRemote || f.cloud == .away { return o }
         if f.kind == .image, let s = CGImageSourceCreateWithURL(f.url as CFURL, nil), let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [String: Any] {
             if let w = p["PixelWidth"] as? Int, let h = p["PixelHeight"] as? Int { o.append(("Pixels", "\(w) × \(h)")) }
             if let t = p["{TIFF}"] as? [String: Any], let m = t["Model"] as? String { o.append(("Camera", m)) }
@@ -354,15 +361,52 @@ struct PatternSheet: View {
 
 struct ConnectSheet: View {
     let w: WindowModel
-    @State private var s = defaults.string(forKey: "server") ?? "smb://"
+    @State private var s = defaults.string(forKey: "server") ?? ""
+    @State private var hosts: [String] = []
+    @State private var busy = false
+    @State private var problem: String?
     private var url: URL? { URL(string: s).flatMap { ["smb", "afp", "nfs", "ftp", "http", "https", "vnc"].contains($0.scheme ?? "") && $0.host?.isEmpty == false ? $0 : nil } }
+    private var place: Remote.Place? { url == nil && (!s.contains("://") || s.lowercased().hasPrefix("sftp://") || s.lowercased().hasPrefix("ssh://")) ? Remote.parse(s) : nil }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Connect to a server").font(.system(size: 16, weight: .semibold))
-            Field(label: "Address, such as smb://nas.local/media") { TextField("", text: $s) }.textFieldStyle(.roundedBorder)
-            HStack { Spacer(); Button("Cancel") { w.sheet = nil }.buttonStyle(SolidButton()).keyboardShortcut(.cancelAction)
-                Button("Connect") { defaults.set(s, forKey: "server"); if let u = url { NSWorkspace.shared.open(u) }; w.sheet = nil }.buttonStyle(SolidButton(primary: true)).keyboardShortcut(.defaultAction).disabled(url == nil) }
-        }.padding(20).frame(width: 440)
+            Field(label: "Address, such as sftp://me@example.com or smb://nas.local/media") { TextField("", text: $s).onSubmit(go) }.textFieldStyle(.roundedBorder).disabled(busy)
+            if !hosts.isEmpty {
+                HStack(spacing: 8) {
+                    Text("From your ssh settings").foregroundStyle(Theme.text2)
+                    Picker("", selection: Binding(get: { hosts.contains(s) ? s : "" }, set: { if !$0.isEmpty { s = $0 } })) { Text("Choose…").tag(""); ForEach(hosts, id: \.self) { Text($0).tag($0) } }.labelsHidden().fixedSize().disabled(busy)
+                }
+            }
+            if let p = problem { Label(p, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.warn).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                if busy { ProgressView().controlSize(.small); Text("Connecting…").foregroundStyle(Theme.text2) }
+                Spacer()
+                Button("Cancel") { if busy, let h = place?.host { Task.detached { SFTPPool.shared.close(h) } }; w.sheet = nil }.buttonStyle(SolidButton()).keyboardShortcut(.cancelAction)
+                Button("Connect", action: go).buttonStyle(SolidButton(primary: true)).keyboardShortcut(.defaultAction).disabled(busy || (url == nil && place == nil))
+            }
+        }.padding(20).frame(width: 460)
+        .task { hosts = await Task.detached { Remote.sshHosts((try? String(contentsOfFile: NSHomeDirectory() + "/.ssh/config", encoding: .utf8)) ?? "") }.value }
+    }
+    private func go() {
+        guard !busy else { return }
+        if let u = url { defaults.set(s, forKey: "server"); NSWorkspace.shared.open(u); w.sheet = nil; return }
+        guard let p = place else { return }
+        busy = true; problem = nil
+        let typed = s
+        Task {
+            let r = await onOwnThread { Result { try SFTPPool.shared.get(p.host).home } }
+            busy = false
+            switch r {
+            case let .success(home):
+                // Cancelled while it was connecting: stay put.
+                guard w.sheet == .connect else { return }
+                defaults.set(typed, forKey: "server")
+                let path = Remote.path(p.host, p.path.isEmpty ? home : p.path)
+                if !AppState.shared.servers.contains(where: { Remote.place($0)?.host == p.host }) { AppState.shared.servers.append(path) }
+                w.sheet = nil; w.tab.go(.folder(path)); w.focusPane()
+            case let .failure(e): problem = e.localizedDescription
+            }
+        }
     }
 }
 

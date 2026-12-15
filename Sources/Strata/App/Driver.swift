@@ -90,7 +90,14 @@ enum Driver {
         case "provider": AISettings.shared.provider = Provider(rawValue: arg)!
         case "shot": await shot(arg, w)
         case "exists": expect(FileManager.default.fileExists(atPath: arg), line)
+        case "holds": let x = arg.split(separator: " ", maxSplits: 1).map(String.init); expect((try? String(contentsOfFile: x[1], encoding: .utf8)) == x[0], line)
         case "missing": expect(!FileManager.default.fileExists(atPath: arg), line)
+        case "loaded": for _ in 0..<300 where t.loading { try? await Task.sleep(for: .milliseconds(50)) }; try? await Task.sleep(for: .milliseconds(300)); expect(!t.loading && t.failure == nil, line, t.failure ?? "still loading")
+        case "fails": for _ in 0..<300 where t.loading { try? await Task.sleep(for: .milliseconds(50)) }; expect(t.failure != nil, line, "no failure"); print("note failure: \(t.failure ?? "")")
+        case "off": if let c = Cmd(rawValue: arg) { expect(!c.enabled(w), line, "enabled") }
+        case "keepsearch": AppState.shared.searches.append(SavedSearch(name: arg, query: t.query, scope: t.scope.rawValue, folder: t.path!))
+        case "runsearch": if let s = AppState.shared.searches.first(where: { $0.name == arg }) { t.run(s) } else { expect(false, line, "not saved") }
+        case "server": AppState.shared.servers = [arg]
         case "recents": t.go(.recents)
         case "tagged": t.go(.tag(arg))
         case "searched":

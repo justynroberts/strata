@@ -73,6 +73,7 @@ enum Fmt {
     static func date(_ d: Date) -> String { d == .distantPast ? "–" : dayF.string(from: d) }
     static func count(_ n: Int, _ one: String, _ many: String? = nil) -> String { "\(n.formatted()) \(n == 1 ? one : many ?? one + "s")" }
     static func path(_ p: String) -> String {
+        if Remote.isRemote(p) { return Remote.spoken(p) }
         let h = NSHomeDirectory()
         return p == h ? "~" : p.hasPrefix(h + "/") ? "~" + p.dropFirst(h.count) : p
     }

@@ -232,7 +232,7 @@ final class Assistant {
 
     func ask(_ request: String, tab: BrowserTab) {
         let cfg = AISettings.shared
-        guard let folder = tab.url, !request.isEmpty else { return }
+        guard let folder = tab.url, !tab.isRemote, !request.isEmpty else { return }
         clear()
         if let p = cfg.ready { problem = p; return }
         let items = Self.subject(tab), provider = cfg.provider
@@ -272,6 +272,8 @@ final class Assistant {
         if contents {
             let cap = brief ? 1500 : 12000
             for f in items.prefix(brief ? 1 : 12) where !f.isDirectory && (f.kind == .document || f.kind == .code) {
+                // Reading a file that is only in the cloud would download it.
+                if f.cloud == .away { continue }
                 guard let h = try? FileHandle(forReadingFrom: f.url), let d = try? h.read(upToCount: cap) else { continue }
                 try? h.close()
                 // Binary formats are no use as text, and would only add noise.

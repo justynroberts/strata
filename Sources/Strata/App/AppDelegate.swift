@@ -47,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if AppState.shared.working == 0 { NSApp.reply(toApplicationShouldTerminate: true) }
         else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.quitWhenIdle() } }
     }
-    func applicationWillTerminate(_ n: Notification) { Updater.shared.reopenIfUpdated() }
+    func applicationWillTerminate(_ n: Notification) { SFTPPool.shared.closeAll(); Updater.shared.reopenIfUpdated() }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
         current?.saveSession()

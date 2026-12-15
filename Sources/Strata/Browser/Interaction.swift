@@ -66,16 +66,17 @@ final class Interaction {
         }
         let sel = tab.selected
         [.open, .openTab].forEach(add)
-        if let f = sel.first, !f.isBrowsable { m.addItem(openWith(sel)) }
+        if let f = sel.first, !f.isBrowsable, !tab.isRemote { m.addItem(openWith(sel)) }
         [.quickLook, .edit].forEach(add); sep()
+        [.cloudGet, .cloudDrop].forEach(add); sep()
         [.copyAcross, .moveAcross, .copyTo, .moveTo, .addTray].forEach(add); sep()
         [.cut, .copy, .copyPath].forEach(add); sep()
         add(sel.count > 1 ? .batchRename : .rename)
         [.duplicate, .link, .compress, .extract].forEach(add)
-        m.addItem(tags(sel)); sep()
+        if !tab.isRemote { m.addItem(tags(sel)) }; sep()
         if sel.contains(where: \.isBrowsable) { [.terminal, .favourite, .calcSizes].forEach(add); sep() }
         add(.share); sep()
-        add(.trash)
+        add(tab.isRemote ? .deleteNow : .trash)
         return m
     }
 
@@ -121,13 +122,13 @@ final class Interaction {
     static func operation(_ info: NSDraggingInfo, to dest: String) -> NSDragOperation {
         let pb = info.draggingPasteboard
         let urls = Actions.urls(pb)
-        if urls.isEmpty { return pb.canReadObject(forClasses: [NSFilePromiseReceiver.self]) ? .copy : [] }
+        if urls.isEmpty { return !Remote.isRemote(dest) && pb.canReadObject(forClasses: [NSFilePromiseReceiver.self]) ? .copy : [] }
         let d = URL(fileURLWithPath: dest)
         if urls.contains(where: { $0.path == dest || dest.hasPrefix($0.path + "/") }) { return [] }
         let mods = NSEvent.modifierFlags, mask = info.draggingSourceOperationMask
         if mods.contains(.option) { return .copy }
         if urls.allSatisfy({ $0.deletingLastPathComponent().path == dest }) { return [] }
-        if mods.contains(.command) || FileOps.device(urls[0]) == FileOps.device(d) { return mask.contains(.move) ? .move : .copy }
+        if mods.contains(.command) || sameDisk(urls[0], d) { return mask.contains(.move) ? .move : .copy }
         return .copy
     }
     static func drop(_ info: NSDraggingInfo, on dest: String, _ w: WindowModel) -> Bool {
@@ -211,11 +212,15 @@ extension Interaction {
         let k = NSEvent.modifierFlags
         if k.contains(.option) { return false }
         if k.contains(.command) { return true }
-        return dragging && urls.first.flatMap(FileOps.device) == FileOps.device(d)
+        return dragging && urls.first.map { sameDisk($0, d) } == true
+    }
+    static func sameDisk(_ a: URL, _ b: URL) -> Bool {
+        if Remote.isRemote(a) || Remote.isRemote(b) { return Remote.place(a.path)?.host == Remote.place(b.path)?.host }
+        return FileOps.device(a) == FileOps.device(b)
     }
     func rename(_ f: FileItem, to name: String?, then focus: NSView?) {
         tab.renaming = nil
-        if let n = name { Actions.attempt(window) { Actions.finish(try FileOps.rename(f.url, to: n), window) } }
+        if let n = name { let u = f.url; Actions.make(in: u, window) { try FileOps.rename(u, to: n) } }
         if let v = focus { v.window?.makeFirstResponder(v) }
     }
 }

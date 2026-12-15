@@ -154,7 +154,8 @@ public enum FileOps {
 
     /// Names already taken in the destination. Items already living there are not conflicts.
     public static func conflicts(_ sources: [URL], in dest: URL) -> [URL] {
-        sources.filter {
+        if Remote.isRemote(dest) { return RemoteOps.conflicts(sources, in: dest) }
+        return sources.filter {
             let t = dest.appendingPathComponent($0.lastPathComponent)
             return exists(t) && !sameFile($0, t)
         }
@@ -163,10 +164,23 @@ public enum FileOps {
     // MARK: Transfer
 
     public static func transfer(_ sources: [URL], to dest: URL, move: Bool, policy: ConflictPolicy, job: FileJob) -> OpResult {
+        // Only here, once everything is done: a finished job can't be cancelled.
+        defer { job.finish() }
+        if Remote.isRemote(dest) { return RemoteOps.transfer(sources, to: dest, move: move, policy: policy, job: job) }
+        let far = sources.filter(Remote.isRemote)
+        guard !far.isEmpty else { return transferHere(sources, to: dest, move: move, policy: policy, job: job) }
+        // The tray can hold both kinds.
+        var r = transferHere(sources.filter { !Remote.isRemote($0) }, to: dest, move: move, policy: policy, job: job)
+        let more = RemoteOps.transfer(far, to: dest, move: move, policy: policy, job: job, placed: Set(r.produced.map(\.path)))
+        r.record.steps += more.record.steps; r.errors += more.errors; r.produced += more.produced
+        return r
+    }
+    /// Downloads to open and read. See RemoteOps.
+    public static func copiesToRead(_ urls: [URL], in dir: URL, job: FileJob) -> OpResult { RemoteOps.copiesToRead(urls, in: dir, job: job) }
+    private static func transferHere(_ sources: [URL], to dest: URL, move: Bool, policy: ConflictPolicy, job: FileJob) -> OpResult {
         var result = OpResult(record: UndoRecord(label: move ? "Move" : "Copy"))
-        guard isDir(dest) else {
+        guard isFolder(dest) else {
             result.errors.append("“\(dest.lastPathComponent)” is not a folder.")
-            job.finish()
             return result
         }
         // Renames on one volume are instant, so only real copying counts towards progress.
@@ -187,11 +201,10 @@ public enum FileOps {
                 result.errors.append("\(src.lastPathComponent): \(error.localizedDescription)")
             }
         }
-        job.finish()
         return result
     }
 
-    private static func isDir(_ u: URL) -> Bool {
+    static func isFolder(_ u: URL) -> Bool {
         var d: ObjCBool = false
         return fm.fileExists(atPath: u.path, isDirectory: &d) && d.boolValue
     }
@@ -340,6 +353,7 @@ public enum FileOps {
     public static func trash(_ urls: [URL]) -> OpResult {
         var r = OpResult(record: UndoRecord(label: "Move to Trash"))
         for u in urls {
+            if Remote.isRemote(u) { r.errors.append("\(u.lastPathComponent): A server has no Trash."); continue }
             do { try r.record.steps.append(trashStep(u)) }
             catch { r.errors.append("\(u.lastPathComponent): \(error.localizedDescription)") }
         }
@@ -348,7 +362,7 @@ public enum FileOps {
 
     /// Permanent. The UI must have asked first.
     public static func delete(_ urls: [URL]) -> [String] {
-        urls.compactMap { u in
+        RemoteOps.delete(urls.filter(Remote.isRemote)) + urls.filter { !Remote.isRemote($0) }.compactMap { u in
             do { try fm.removeItem(at: u); return nil }
             catch { return "\(u.lastPathComponent): \(error.localizedDescription)" }
         }
@@ -364,6 +378,7 @@ public enum FileOps {
     public static func rename(_ url: URL, to name: String) throws -> OpResult {
         try validate(name: name)
         let target = url.deletingLastPathComponent().appendingPathComponent(name)
+        if Remote.isRemote(url) { try RemoteOps.rename(url, target); return OpResult(record: UndoRecord(label: "Rename", steps: [.moved(from: url, to: target)]), produced: [target]) }
         // Same file under a different case is a legitimate rename on a case-insensitive disk.
         if exists(target), !sameEntry(url, target) { throw FileOpError("“\(name)” already exists here.") }
         guard Darwin.rename(url.path, target.path) == 0 else { throw FileOpError(String(cString: strerror(errno))) }
@@ -372,6 +387,7 @@ public enum FileOps {
 
     public static func newFolder(in dir: URL, name: String = "New Folder") throws -> OpResult {
         try validate(name: name)
+        if Remote.isRemote(dir) { return OpResult(record: UndoRecord(label: "New Folder"), produced: [try RemoteOps.make(dir, name, data: nil)]) }
         let u = uniqueURL(dir.appendingPathComponent(name))
         try fm.createDirectory(at: u, withIntermediateDirectories: false)
         return OpResult(record: UndoRecord(label: "New Folder", steps: [.created(u)]), produced: [u])
@@ -379,6 +395,7 @@ public enum FileOps {
 
     public static func newFile(in dir: URL, name: String, data: Data = Data()) throws -> OpResult {
         try validate(name: name)
+        if Remote.isRemote(dir) { return OpResult(record: UndoRecord(label: "New File"), produced: [try RemoteOps.make(dir, name, data: data)]) }
         let u = uniqueURL(dir.appendingPathComponent(name))
         try data.write(to: u, options: .withoutOverwriting)
         return OpResult(record: UndoRecord(label: "New File", steps: [.created(u)]), produced: [u])
@@ -403,6 +420,9 @@ public enum FileOps {
         for step in record.steps.reversed() {
             do {
                 switch step {
+                case let .moved(from, to) where Remote.isRemote(to):
+                    try RemoteOps.rename(to, from, parents: true)
+                    r.record.steps.append(.moved(from: to, to: from)); r.produced.append(from)
                 case let .moved(from, to):
                     guard exists(to) else { throw FileOpError("“\(to.lastPathComponent)” has moved since.") }
                     if exists(from), !sameFile(from, to) { throw FileOpError("“\(from.lastPathComponent)” is taken again.") }

@@ -58,6 +58,7 @@ struct IconGrid: NSViewRepresentable {
             if NameField.isEditing(in: view) { return }
             let stats = StatsStore.shared.revision
             if g.size != lastSize { lastSize = g.size; view.collectionViewLayout?.invalidateLayout(); if lastRevision == g.revision { view.reloadData() } }
+            view.setDraggingSourceOperationMask(g.tab.isRemote ? [] : [.copy, .move, .link, .generic], forLocal: false)
             if g.revision != lastRevision {
                 lastRevision = g.revision; lastStats = stats
                 items = g.items
@@ -143,7 +144,7 @@ struct IconGrid: NSViewRepresentable {
     }
 
     final class Tile: NSCollectionViewItem {
-        let box = Box(), pic = NSImageView(), label = NameField(size: 12)
+        let box = Box(), pic = NSImageView(), label = NameField(size: 12), cloud = NSImageView()
         private var path = "", req: Any?
         private weak var owner: Coordinator?
         private var picSize: [NSLayoutConstraint] = []
@@ -162,9 +163,11 @@ struct IconGrid: NSViewRepresentable {
             pic.imageScaling = .scaleProportionallyUpOrDown
             pic.wantsLayer = true
             label.alignment = .center; label.maximumNumberOfLines = 2; label.cell?.wraps = true; label.lineBreakMode = .byTruncatingMiddle
-            for v in [pic, label] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; box.addSubview(v) }
+            cloud.contentTintColor = Theme.NS.text2
+            for v in [pic, label, cloud] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; box.addSubview(v) }
             picSize = [pic.widthAnchor.constraint(equalToConstant: 64), pic.heightAnchor.constraint(equalToConstant: 64)]
             NSLayoutConstraint.activate(picSize + [
+                cloud.topAnchor.constraint(equalTo: box.topAnchor, constant: 5), cloud.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -5),
                 pic.topAnchor.constraint(equalTo: box.topAnchor, constant: 6), pic.centerXAnchor.constraint(equalTo: box.centerXAnchor),
                 label.topAnchor.constraint(equalTo: pic.bottomAnchor, constant: 4),
                 label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 4), label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -4),
@@ -180,7 +183,8 @@ struct IconGrid: NSViewRepresentable {
             picSize.forEach { $0.constant = size }
             view.toolTip = f.name
             view.alphaValue = AppState.shared.cutPaths.contains(f.path) ? 0.45 : f.isHidden ? 0.6 : 1
-            view.setAccessibilityLabel(f.name)
+            cloud.image = Artwork.cloudBadge(f.cloud); cloud.isHidden = cloud.image == nil
+            view.setAccessibilityLabel(f.name + (cloud.isHidden ? "" : ", \(f.cloud?.title ?? "")"))
             if let c = Artwork.cachedThumb(f, size: size) { pic.image = c }
             else {
                 if fresh || f.isBrowsable || pic.image == nil { pic.image = Artwork.icon(f, size: size) }

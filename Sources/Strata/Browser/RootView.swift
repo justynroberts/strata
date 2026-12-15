@@ -149,7 +149,32 @@ struct Sidebar: View {
                             }
                     }
                     addHere
+                    if !app.searches.isEmpty { heading("Searches") }
+                    ForEach(app.searches) { s in
+                        SideRow(title: s.name, symbol: "magnifyingglass", on: w.tab.query == s.query && w.tab.path == s.folder && w.tab.scope.rawValue == s.scope, over: false) {
+                            if NSEvent.modifierFlags.contains(.command) { w.pane.open(.folder(s.folder)) }
+                            w.tab.run(s); w.focusPane()
+                        }
+                        .help("\(s.query), in \(s.scope == SearchScope.everywhere.rawValue ? "this Mac" : Fmt.path(s.folder))")
+                        .contextMenu {
+                            Button("Open in New Tab") { w.pane.open(.folder(s.folder)); w.tab.run(s) }
+                            Button("Rename…") { Actions.ask(w, "Rename this search", s.name, "Rename") { n in if let i = app.searches.firstIndex(where: { $0.id == s.id }) { app.searches[i].name = n } } }
+                            Divider()
+                            Button("Remove Search") { app.searches.removeAll { $0.id == s.id } }
+                        }
+                    }
+                    if !app.servers.isEmpty { heading("Servers") }
+                    ForEach(app.servers, id: \.self) { s in
+                        row(Remote.place(s)?.host ?? s, "server.rack", .folder(s), drop: s).help(Fmt.path(s))
+                            .contextMenu {
+                                Button("Open in New Tab") { w.pane.open(.folder(s)) }
+                                Button("Disconnect") { disconnect(s) }
+                                Divider()
+                                Button("Remove Server") { disconnect(s); app.servers.removeAll { $0 == s } }
+                            }
+                    }
                     heading("This Mac")
+                    if let c = Self.iCloud { row("iCloud Drive", "icloud", .folder(c), drop: c) }
                     row("Recents", "clock", .recents)
                     row("Health", "waveform.path.ecg", .health)
                     row("Trash", "trash", .folder(NSHomeDirectory() + "/.Trash"), trash: true)
@@ -169,7 +194,20 @@ struct Sidebar: View {
             }.scrollIndicators(.never)
         }.background(Theme.side)
     }
+    /// Nil when iCloud Drive is off on this Mac.
+    static let iCloud: String? = {
+        let p = NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs"
+        return FileManager.default.fileExists(atPath: p) ? p : nil
+    }()
+    /// Anything still copying would be cut off, so that has to finish or be stopped first.
+    private func disconnect(_ s: String) {
+        guard let h = Remote.place(s)?.host else { return }
+        guard app.idle else { w.say("Wait for the copying to finish first"); return }
+        for x in app.windows { for p in x.panes { for t in p.tabs where t.path.flatMap(Remote.place)?.host == h { t.go(.folder(NSHomeDirectory())) } } }
+        Task.detached { SFTPPool.shared.close(h) }
+    }
     static func symbol(_ p: String) -> String {
+        if Remote.isRemote(p) { return "server.rack" }
         let h = NSHomeDirectory()
         switch p {
         case h: return "house"; case h + "/Desktop": return "menubar.dock.rectangle"; case h + "/Documents": return "doc.text"
@@ -287,21 +325,23 @@ struct PaneView: View {
     }
     private func scopes(_ t: BrowserTab) -> some View {
         HStack(spacing: 2) {
-            ForEach(SearchScope.allCases, id: \.self) { s in
+            ForEach(t.isRemote ? [.here] : SearchScope.allCases, id: \.self) { s in
                 Button(s.rawValue) { t.scope = s }.buttonStyle(.plain).font(.system(size: 12, weight: t.scope == s ? .medium : .regular))
                     .foregroundStyle(t.scope == s ? Theme.text : Theme.text3).padding(.horizontal, 8).frame(height: 26)
                     .overlay(alignment: .bottom) { if t.scope == s { Rectangle().fill(Theme.accent).frame(height: 2) } }
             }
             Spacer()
+            if Cmd.saveSearch.enabled(w), w.tab === t { IconButton(symbol: "bookmark", help: "Save this search  ⌘S", size: 12) { Cmd.saveSearch.run(w) } }
         }.padding(.horizontal, 6).overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
     @ViewBuilder private func content(_ t: BrowserTab) -> some View {
         if t.location == .health { HealthView(w: w) }
         else if let f = t.failure { problem(t, f) }
-        else if t.mode == .map && t.path != nil && !t.isSearching { MapPane(w: w, t: t) }
-        else if t.shown.isEmpty && !t.loading && t.mode != .columns { empty(t) }
+        else if t.loading && t.isRemote && t.items.isEmpty { VStack(spacing: 10) { ProgressView().controlSize(.small); Text("Connecting to \(t.path.flatMap(Remote.place)?.host ?? "")…").foregroundStyle(Theme.text2) }.frame(maxWidth: .infinity, maxHeight: .infinity) }
+        else if t.mode == .map && !t.isRemote && t.path != nil && !t.isSearching { MapPane(w: w, t: t) }
+        else if t.shown.isEmpty && !t.loading && (t.mode != .columns || t.isRemote) { empty(t) }
         else {
-            switch t.path == nil ? (t.mode == .icons ? .icons : .list) : t.mode {
+            switch t.path == nil || t.isRemote ? (t.mode == .icons ? .icons : .list) : t.mode {
             case .icons: IconGrid(window: w, tab: t, items: t.shown, selection: t.selection, revision: t.revision, size: t.iconSize, active: active).id(t.id)
             case .columns where !t.isSearching: ColumnsView(w: w, t: t, active: active).id(t.id)
             case .gallery: GalleryView(w: w, t: t, active: active).id(t.id)
@@ -384,6 +424,11 @@ struct PathBar: View {
     let w: WindowModel, tab: BrowserTab, active: Bool
     var crumbs: [(String, String)] {
         guard let p = tab.path else { return [] }
+        if let r = Remote.place(p) {
+            var out = [(r.host, Remote.path(r.host, "/"))], cur = ""
+            for c in r.path.split(separator: "/") { cur += "/" + c; out.append((String(c), Remote.path(r.host, cur))) }
+            return out
+        }
         let h = NSHomeDirectory()
         var out: [(String, String)] = [], cur = ""
         let rest: Substring
@@ -410,7 +455,7 @@ struct PathBar: View {
                 ViewThatFits(in: .horizontal) { git(g, words: true); git(g, words: false); Color.clear.frame(width: 0, height: 1) }
                     .help("\(g.branch), \(Fmt.count(g.changes, "change"))")
             }
-            if tab.path != nil { IconButton(symbol: "terminal", help: "Open in \(Actions.terminal.name)  ⌥⌘T", size: 12) { if let p = tab.path { Actions.openTerminal(URL(fileURLWithPath: p), w) } } }
+            if tab.path != nil, !tab.isRemote { IconButton(symbol: "terminal", help: "Open in \(Actions.terminal.name)  ⌥⌘T", size: 12) { if let p = tab.path { Actions.openTerminal(URL(fileURLWithPath: p), w) } } }
         }
         .padding(.horizontal, 6).frame(height: 32)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
@@ -702,8 +747,10 @@ struct TrayBar: View {
     }
     private func send(_ move: Bool) {
         guard let d = w.tab.url else { return }
-        let gone = app.tray.filter { !FileOps.exists($0) }
+        let gone = app.tray.filter { !Remote.isRemote($0) && !FileOps.exists($0) }
         if !gone.isEmpty { app.tray.removeAll { u in gone.contains(u) }; w.say("\(Fmt.count(gone.count, "item")) had already moved and left the tray") }
-        Actions.transfer(app.tray, to: d, move: move, w) { _ in app.tray.removeAll { !FileOps.exists($0) || !move } }
+        Actions.transfer(app.tray, to: d, move: move, w) { r in
+            app.tray.removeAll { !move || (Remote.isRemote($0) ? r.errors.isEmpty && !r.produced.isEmpty : !FileOps.exists($0)) }
+        }
     }
 }

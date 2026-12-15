@@ -88,6 +88,7 @@ final class BrowserTab: Identifiable {
     }
 
     var path: String? { location.path }
+    var isRemote: Bool { path.map(Remote.isRemote) ?? false }
     var url: URL? { path.map { URL(fileURLWithPath: $0) } }
     var canGoBack: Bool { !back.isEmpty }
     var canGoForward: Bool { !forward.isEmpty }
@@ -113,7 +114,7 @@ final class BrowserTab: Identifiable {
     func goBack() { if let l = back.popLast() { let from = path; forward.append(location); move(to: l, select: from) } }
     func goForward() { if let l = forward.popLast() { back.append(location); move(to: l, select: nil) } }
     func goUp() {
-        guard let p = path, p != "/" else { return }
+        guard let p = path, p != "/", Remote.place(p)?.path != "/" else { return }
         go(.folder((p as NSString).deletingLastPathComponent), select: p)
     }
     /// Follows the column view without adding a step to history for every arrow press.
@@ -143,6 +144,14 @@ final class BrowserTab: Identifiable {
 
     // MARK: Loading
 
+    /// After something changed elsewhere. A server that has failed is left alone, or it would ask for the password again each time.
+    func reload() { if isRemote, failure != nil { return }; load() }
+
+    /// Runs a saved search: the place first, because going somewhere clears the search field.
+    func run(_ s: SavedSearch) {
+        go(.folder(s.folder)); scope = SearchScope(rawValue: s.scope) ?? .below; query = s.query
+    }
+
     func load() {
         generation += 1
         let g = generation
@@ -150,6 +159,7 @@ final class BrowserTab: Identifiable {
         case let .folder(p):
             loading = items.isEmpty
             let hidden = AppState.shared.showHidden, open = expanded
+            if isRemote { loadRemote(p, hidden); return }
             if watcher == nil || watchedPath != p { watch(p) }
             Task.detached(priority: .userInitiated) {
                 let r = Result { try DirectoryLoader.load(URL(fileURLWithPath: p), showHidden: hidden) }
@@ -168,6 +178,23 @@ final class BrowserTab: Identifiable {
             ask(NSPredicate(format: "kMDItemUserTags == %@", t), sort: nil, limit: 2000, g)
         case .health:
             watcher = nil; loading = false
+        }
+    }
+
+    @ObservationIgnored private var fetching: String?
+    @ObservationIgnored private var again = false
+    /// One request at a time for each folder, or every refresh would add another one waiting on a slow server.
+    private func loadRemote(_ p: String, _ hidden: Bool) {
+        watcher = nil
+        if fetching == p { again = true; return }
+        fetching = p; again = false
+        Task {
+            let r = await onOwnThread { Result { try DirectoryLoader.load(URL(fileURLWithPath: p), showHidden: hidden) } }
+            guard fetching == p else { return }
+            fetching = nil
+            guard path == p else { return }
+            apply(r, [:])
+            if again, failure == nil { load() }
         }
     }
 
@@ -212,7 +239,7 @@ final class BrowserTab: Identifiable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: w)
     }
     func measure(force: Bool = false) {
-        guard let p = path, force || (AppState.shared.folderSizes && StatsStore.measurable(parent: p)) else { return }
+        guard let p = path, !isRemote, force || (AppState.shared.folderSizes && StatsStore.measurable(parent: p)) else { return }
         if let v = AppState.shared.volumes.filter({ p.hasPrefix($0.path) }).max(by: { $0.path.count < $1.path.count }), !v.local, !force { return }
         StatsStore.shared.request(items + children.values.flatMap { $0 })
     }
@@ -276,6 +303,8 @@ final class BrowserTab: Identifiable {
     }
 
     func expand(_ p: String) {
+        // Opening a triangle waits for the folder, which a server may take seconds to send.
+        if Remote.isRemote(p) { return }
         guard children[p] == nil || !expanded.contains(p) else { return }
         let kids = (try? DirectoryLoader.load(URL(fileURLWithPath: p), showHidden: AppState.shared.showHidden)) ?? []
         children[p] = kids; expanded.insert(p)
@@ -294,7 +323,7 @@ final class BrowserTab: Identifiable {
         let g = searchGeneration
         spot?.stop()
         let q = SearchQuery(query)
-        guard !q.isEmpty, scope != .here, let p = path else {
+        guard !q.isEmpty, scope != .here, let p = path, !isRemote else {
             searching = false
             if found != nil { found = nil }
             refilter()
@@ -350,7 +379,7 @@ final class BrowserTab: Identifiable {
     // MARK: Space map
 
     func loadMap(force: Bool = false) {
-        guard let p = path, force || map?.path != p else { return }
+        guard let p = path, !isRemote, force || map?.path != p else { return }
         mapCancel?.cancel()
         let job = FileJob(label: ""); mapCancel = job
         map = nil; mapFocus = []; mapProgress = "Measuring…"

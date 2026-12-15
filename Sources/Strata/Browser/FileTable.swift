@@ -87,6 +87,8 @@ struct FileTable: NSViewRepresentable {
             applying = true
             defer { applying = false }
             let stats = StatsStore.shared.revision
+            // Other apps can't read a file on a server, so don't offer them one.
+            view.setDraggingSourceOperationMask(t.tab.isRemote ? [] : [.copy, .move, .link, .generic], forLocal: false)
             if t.revision != lastRevision {
                 lastRevision = t.revision; lastStats = stats
                 var keep: [String: Node] = [:]
@@ -154,7 +156,7 @@ struct FileTable: NSViewRepresentable {
             if let hit = nodes[f.path] { return hit }
             let c = Node(f); nodes[f.path] = c; return c
         }
-        func outlineView(_ o: NSOutlineView, isItemExpandable i: Any) -> Bool { isList && (i as! Node).item.isBrowsable && !p.tab.isSearching }
+        func outlineView(_ o: NSOutlineView, isItemExpandable i: Any) -> Bool { isList && (i as! Node).item.isBrowsable && !p.tab.isSearching && !p.tab.isRemote }
         func outlineView(_ o: NSOutlineView, shouldExpandItem i: Any) -> Bool { if !applying { p.tab.expand((i as! Node).item.path) }; return true }
         func outlineViewItemDidCollapse(_ n: Notification) {
             if !applying, let x = n.userInfo?["NSObject"] as? Node { p.tab.collapse(x.item.path) }
@@ -327,7 +329,7 @@ struct FileTable: NSViewRepresentable {
     // MARK: Cell views
 
     final class NameCell: NSView {
-        let icon = NSImageView(), label = NameField(size: 13), where_ = NSTextField(labelWithString: ""), mark = NSTextField(labelWithString: ""), dots = Dots(), chevron = NSImageView()
+        let icon = NSImageView(), label = NameField(size: 13), where_ = NSTextField(labelWithString: ""), mark = NSTextField(labelWithString: ""), dots = Dots(), chevron = NSImageView(), cloud = NSImageView()
         private var path = ""
         private var req: Any?
         init(id: NSUserInterfaceItemIdentifier, chevron on: Bool) {
@@ -338,7 +340,7 @@ struct FileTable: NSViewRepresentable {
             mark.font = .systemFont(ofSize: 11, weight: .semibold)
             chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
             chevron.contentTintColor = Theme.NS.text3; chevron.isHidden = !on
-            let s = NSStackView(views: [icon, label, where_, NSView(), dots, mark, chevron])
+            let s = NSStackView(views: [icon, label, where_, NSView(), cloud, dots, mark, chevron])
             s.spacing = 7; s.translatesAutoresizingMaskIntoConstraints = false; s.distribution = .fill
             addSubview(s)
             label.setContentHuggingPriority(.init(760), for: .horizontal)
@@ -361,9 +363,10 @@ struct FileTable: NSViewRepresentable {
             mark.isHidden = git == nil
             if let g = git { mark.stringValue = String(g.title.prefix(1)); mark.textColor = Theme.NS.git(g); mark.toolTip = "Git: \(g.title)" }
             dots.tags = f.tags
+            cloud.image = Artwork.cloudBadge(f.cloud); cloud.isHidden = cloud.image == nil; cloud.toolTip = f.cloud?.title; cloud.contentTintColor = Theme.NS.text3
             where_.isHidden = place == nil; where_.stringValue = place ?? ""
             if !chevron.isHidden || !f.isBrowsable { chevron.alphaValue = f.isBrowsable ? 1 : 0 } else { chevron.alphaValue = 1 }
-            setAccessibilityLabel(f.name + (git.map { ", git \($0.title)" } ?? ""))
+            setAccessibilityLabel(f.name + (git.map { ", git \($0.title)" } ?? "") + (cloud.isHidden ? "" : ", \(f.cloud?.title ?? "")"))
         }
     }
     final class Dots: NSView {

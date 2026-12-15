@@ -23,6 +23,12 @@ struct Favourite: Codable, Identifiable, Equatable {
     var id: String { path }
 }
 
+/// A search worth keeping: what to look for, and where.
+struct SavedSearch: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String, query: String, scope: String, folder: String
+}
+
 @MainActor @Observable
 final class RunningJob: Identifiable {
     let job: FileJob
@@ -37,6 +43,9 @@ final class AppState {
     static let shared = AppState()
 
     var favourites: [Favourite] { didSet { save(favourites, "favourites") } }
+    var searches: [SavedSearch] { didSet { save(searches, "searches") } }
+    /// Folders on servers, as Remote paths. No passwords: ssh looks after those.
+    var servers: [String] { didSet { defaults.set(servers, forKey: "servers") } }
     var volumes: [Volume] = []
     var tray: [URL] = []
     var jobs: [RunningJob] = []
@@ -73,6 +82,8 @@ final class AppState {
         editor = defaults.string(forKey: "editor") ?? ""
         func read<T: Decodable>(_ k: String, _: T.Type) -> T? { defaults.data(forKey: k).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
         visits = read("visits", [String: [Double]].self) ?? [:]
+        searches = read("searches", [SavedSearch].self) ?? []
+        servers = (defaults.stringArray(forKey: "servers") ?? []).filter(Remote.isRemote)
         let h = NSHomeDirectory()
         favourites = read("favourites", [Favourite].self) ?? [h, h + "/Desktop", h + "/Documents", h + "/Downloads", "/Applications"]
             .map { Favourite(path: $0, name: Fmt.name($0)) }
@@ -162,6 +173,7 @@ final class StatsStore {
 
     /// Measuring these unasked would raise a privacy prompt per folder, or crawl the whole disk.
     static func measurable(parent: String) -> Bool {
+        if Remote.isRemote(parent) { return false }
         let h = NSHomeDirectory()
         if [h, "/", "/Users", "/System", "/Volumes", "/private", "/Library"].contains(parent) { return false }
         return !parent.hasPrefix(h + "/Library") && !parent.hasPrefix("/System/")

@@ -10,6 +10,7 @@ enum Cmd: String, CaseIterable {
     case asList, asIcons, asColumns, asGallery, asMap, hidden, foldersFirst, sidebar, inspector, tray, split, swap, mirror, refresh, bigger, smaller, calcSizes
     case back, forward, up, palette, goTo, home, desktop, documents, downloads, applications, recents, health, otherPane, nextTab, prevTab, connect, favourite
     case ask, terminal, duplicates
+    case saveSearch, cloudGet, cloudDrop
 
     struct Key { let k: String; let m: NSEvent.ModifierFlags; init(_ k: String, _ m: NSEvent.ModifierFlags = .command) { self.k = k; self.m = m } }
     static func f(_ n: Int) -> Key { Key(String(UnicodeScalar(UInt32(NSF1FunctionKey + n - 1))!), []) }
@@ -89,14 +90,17 @@ enum Cmd: String, CaseIterable {
         case .ask: return ("Ask AI", "sparkle.magnifyingglass", Key("j"))
         case .terminal: return ("Open in Terminal", "terminal", Key("t", [.command, .option]))
         case .duplicates: return ("Find Duplicates…", "square.on.square.dashed", nil)
+        case .saveSearch: return ("Save This Search…", "bookmark", Key("s"))
+        case .cloudGet: return ("Download from Cloud", "icloud.and.arrow.down", nil)
+        case .cloudDrop: return ("Remove Download", "icloud.slash", nil)
         }
     }
 
     static let menus: [(String, [Cmd?])] = [
         ("File", [.newWindow, .newTab, .newFolder, .newFile, nil, .open, .openTab, .openOther, .quickLook, .edit, .terminal, nil,
                   .rename, .batchRename, .duplicate, .link, .compress, .extract, .share, nil,
-                  .copyAcross, .moveAcross, .copyTo, .moveTo, .addTray, nil, .trash, .deleteNow, .emptyTrash, nil, .closeTab]),
-        ("Edit", [.undo, .redo, nil, .cut, .copy, .paste, .pasteMove, .copyPath, nil, .selectAll, .selectPattern, .invert, nil, .find]),
+                  .copyAcross, .moveAcross, .copyTo, .moveTo, .addTray, nil, .cloudGet, .cloudDrop, nil, .trash, .deleteNow, .emptyTrash, nil, .closeTab]),
+        ("Edit", [.undo, .redo, nil, .cut, .copy, .paste, .pasteMove, .copyPath, nil, .selectAll, .selectPattern, .invert, nil, .find, .saveSearch]),
         ("View", [.asList, .asIcons, .asColumns, .asGallery, .asMap, nil, .split, .swap, .mirror, nil, .sidebar, .inspector, .tray, nil,
                   .hidden, .foldersFirst, nil, .bigger, .smaller, .calcSizes, .refresh]),
         ("Go", [.palette, .goTo, nil, .back, .forward, .up, nil, .home, .desktop, .documents, .downloads, .applications, .recents, nil, .health, .connect, nil,
@@ -143,10 +147,17 @@ enum Cmd: String, CaseIterable {
         return s.count == 1 && s[0].isBrowsable ? s[0].path : w.tab.path
     }
 
+    /// These read or change files directly, or would fetch whole folders from a server without saying so.
+    static let localOnly: Set<Cmd> = [.quickLook, .edit, .batchRename, .link, .compress, .extract, .share, .asColumns, .asGallery, .asMap, .calcSizes, .terminal, .ask, .duplicates, .saveSearch]
+
     @MainActor func enabled(_ w: WindowModel) -> Bool {
         let t = w.tab, any = !t.selection.isEmpty, inFolder = t.path != nil
+        if t.isRemote, Self.localOnly.contains(self) { return false }
         switch self {
         case .open, .quickLook, .duplicate, .compress, .copyTo, .moveTo, .addTray, .trash, .deleteNow, .cut, .copy, .share, .link: return any
+        case .saveSearch: return !t.query.isEmpty && inFolder
+        case .cloudGet: return t.selected.contains { $0.cloud == .away }
+        case .cloudDrop: return t.selected.contains { $0.cloud == .here }
         case .edit: return t.selected.contains { !$0.isDirectory }
         case .rename: return any
         case .batchRename: return t.selection.count > 1
@@ -178,15 +189,11 @@ enum Cmd: String, CaseIterable {
         case .newTab: w.pane.open(t.path.map { .folder($0) } ?? .folder(home)); w.focusPane()
         case .closeTab: if w.pane.tabs.count > 1 { w.pane.close(w.pane.current) } else { w.window?.performClose(nil) }
         case .newFolder:
-            Actions.attempt(w) {
-                let r = try FileOps.newFolder(in: t.url!)
-                Actions.finish(r, w); t.renaming = r.produced.first?.path
-            }
+            let d = t.url!
+            Actions.make(in: d, w, { try FileOps.newFolder(in: d) }) { r in Actions.nameNew(r, in: t, w) }
         case .newFile:
-            Actions.attempt(w) {
-                let r = try FileOps.newFile(in: t.url!, name: "untitled.txt")
-                Actions.finish(r, w); t.renaming = r.produced.first?.path
-            }
+            let d = t.url!
+            Actions.make(in: d, w, { try FileOps.newFile(in: d, name: "untitled.txt") }) { r in Actions.nameNew(r, in: t, w) }
         case .open: Actions.open(sel, w)
         case .openOther:
             guard let f = sel.first(where: \.isBrowsable) else { return }
@@ -195,7 +202,7 @@ enum Cmd: String, CaseIterable {
         case .openTab: for f in sel where f.isBrowsable { w.pane.open(.folder(f.path)) }
         case .quickLook: QuickLook.shared.toggle(w)
         case .edit: Actions.edit(sel)
-        case .rename: if sel.count > 1 { w.sheet = .rename } else { t.renaming = sel.first?.path }
+        case .rename: if sel.count > 1, !t.isRemote { w.sheet = .rename } else { t.renaming = sel.first?.path }
         case .batchRename: w.sheet = .rename
         case .duplicate:
             let by = Dictionary(grouping: sel.map(\.url)) { $0.deletingLastPathComponent().path }
@@ -236,7 +243,7 @@ enum Cmd: String, CaseIterable {
         case .selectPattern: w.sheet = .pattern
         case .invert: t.selection = Set(t.shown.map(\.path)).subtracting(t.selection)
         case .copyPath:
-            let p = sel.isEmpty ? [t.path!] : sel.map(\.path)
+            let p = (sel.isEmpty ? [t.path!] : sel.map(\.path)).map(Remote.spoken)
             NSPasteboard.general.clearContents(); NSPasteboard.general.setString(p.joined(separator: "\n"), forType: .string)
             w.say(p.count == 1 ? "Copied \(Fmt.path(p[0]))" : "Copied \(p.count) paths")
         case .find: w.searchFocus += 1
@@ -278,6 +285,9 @@ enum Cmd: String, CaseIterable {
         case .ask: w.ask.toggle()
         case .terminal: if let p = Cmd.folderTarget(w) { Actions.openTerminal(URL(fileURLWithPath: p), w) }
         case .duplicates: w.sheet = .duplicates
+        case .saveSearch: Actions.saveSearch(w)
+        case .cloudGet: Actions.cloud(sel, download: true, w)
+        case .cloudDrop: Actions.cloud(sel, download: false, w)
         }
     }
 

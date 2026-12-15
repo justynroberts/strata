@@ -74,6 +74,15 @@ public struct FileItem: Identifiable, Hashable, Sendable {
     public let created: Date
     public let tags: [String]
     public let kind: FileKind
+    /// Where the contents are, for files a cloud service looks after. Nil for everything else.
+    public let cloud: Cloud?
+
+    public enum Cloud: String, Sendable {
+        case away, downloading, uploading, here
+        public var title: String {
+            switch self { case .away: return "Not downloaded"; case .downloading: return "Downloading"; case .uploading: return "Uploading"; case .here: return "On this Mac" }
+        }
+    }
 
     public var id: String { path }
     /// Opens in the browser rather than in an app.
@@ -84,12 +93,23 @@ public struct FileItem: Identifiable, Hashable, Sendable {
         .isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isHiddenKey, .fileSizeKey,
         .contentModificationDateKey, .creationDateKey, .tagNamesKey,
     ]
+    /// Asked only where a cloud service is at work: it costs a call to that service per file.
+    static let cloudKeys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsDownloadingKey, .ubiquitousItemIsUploadingKey]
+    static func inCloud(_ dir: URL) -> Bool {
+        dir.path.contains("/Library/Mobile Documents") || dir.path.contains("/Library/CloudStorage/") || FileManager.default.isUbiquitousItem(at: dir)
+    }
+    static func cloud(_ v: URLResourceValues) -> Cloud? {
+        guard v.isUbiquitousItem == true else { return nil }
+        if v.ubiquitousItemIsDownloading == true { return .downloading }
+        if v.ubiquitousItemDownloadingStatus == .notDownloaded { return .away }
+        return v.ubiquitousItemIsUploading == true ? .uploading : .here
+    }
 
     public init?(url: URL) {
         // Read through a fresh URL: resource values are cached per URL object.
         var u = url
         u.removeAllCachedResourceValues()
-        guard let v = try? u.resourceValues(forKeys: FileItem.keys) else { return nil }
+        guard !Remote.isRemote(url), let v = try? u.resourceValues(forKeys: FileItem.inCloud(url.deletingLastPathComponent()) ? FileItem.keys.union(FileItem.cloudKeys) : FileItem.keys) else { return nil }
         self.init(url: url, values: v)
     }
 
@@ -115,16 +135,25 @@ public struct FileItem: Identifiable, Hashable, Sendable {
         created = v.creationDate ?? .distantPast
         tags = v.tagNames ?? []
         kind = FileKind.of(name: name, isDirectory: dir, isPackage: package)
+        cloud = FileItem.cloud(v)
     }
+
+    init(remote u: URL, name n: String, isDirectory d: Bool, isSymlink l: Bool, size s: Int64, modified m: Date) {
+        url = u; path = u.path; name = n; isDirectory = d; isPackage = false; isSymlink = l; isHidden = n.hasPrefix(".")
+        size = s; modified = m; created = .distantPast; tags = []; kind = FileKind.of(name: n, isDirectory: d, isPackage: false); cloud = nil
+    }
+    public var isRemote: Bool { Remote.isRemote(path) }
 }
 
 public enum DirectoryLoader {
     public static func load(_ dir: URL, showHidden: Bool) throws -> [FileItem] {
+        if Remote.isRemote(dir) { return try RemoteOps.list(dir.path, showHidden: showHidden) }
+        let keys = FileItem.inCloud(dir) ? FileItem.keys.union(FileItem.cloudKeys) : FileItem.keys
         let urls = try FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: Array(FileItem.keys),
+            at: dir, includingPropertiesForKeys: Array(keys),
             options: showHidden ? [] : [.skipsHiddenFiles])
         return urls.compactMap { u in
-            guard let v = try? u.resourceValues(forKeys: FileItem.keys) else { return nil }
+            guard let v = try? u.resourceValues(forKeys: keys) else { return nil }
             // Rebuild on the directory we were asked for, so /tmp does not turn into /private/tmp.
             let url = dir.appendingPathComponent(u.lastPathComponent, isDirectory: v.isDirectory ?? false)
             return FileItem(url: url, values: v)
