@@ -85,7 +85,7 @@ public struct BatchRename: Equatable, Sendable {
         if let bad = changes.first(where: { $0.problem != nil }) { throw FileOpError("\(bad.newName): \(bad.problem!)") }
         var done: [(from: URL, to: URL)] = []
         func step(_ a: URL, _ b: URL) throws {
-            if FileOps.exists(b), !FileOps.sameFile(a, b) { throw FileOpError("“\(b.lastPathComponent)” already exists here.") }
+            if FileOps.exists(b), !FileOps.sameEntry(a, b) { throw FileOpError("“\(b.lastPathComponent)” already exists here.") }
             guard Darwin.rename(a.path, b.path) == 0 else { throw FileOpError(String(cString: strerror(errno))) }
             done.append((a, b))
         }
@@ -98,7 +98,9 @@ public struct BatchRename: Equatable, Sendable {
             }
             for (t, c) in temps { try step(t, c.url.deletingLastPathComponent().appendingPathComponent(c.newName)) }
         } catch {
-            for d in done.reversed() { _ = Darwin.rename(d.to.path, d.from.path) }
+            var stuck: [String] = []
+            for d in done.reversed() where Darwin.rename(d.to.path, d.from.path) != 0 { stuck.append("“\(d.from.lastPathComponent)” is now called “\(d.to.lastPathComponent)”") }
+            if !stuck.isEmpty { throw FileOpError("\(error.localizedDescription) Some names could not be put back: \(stuck.joined(separator: ", ")).") }
             throw error
         }
         // Recorded with both hops, so undo also survives swaps.

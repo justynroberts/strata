@@ -192,11 +192,76 @@ final class FileOpsTests: TempCase {
         XCTAssertEqual(job.snapshot.fraction, 1, accuracy: 0.01)
         XCTAssertEqual(undo(r.record).errors, [])
         XCTAssertEqual(read("s/F/a.bin")?.count, 3_000_000)
+        // One file can't be removed: by then others may be gone, so undo must leave the whole copy alone.
+        for n in ["1", "2", "3"] { file("p/G/\(n).txt", n) }
+        let locked = dir.appendingPathComponent("p/G/2.txt").path
+        chflags(locked, UInt32(UF_IMMUTABLE)); defer { chflags(locked, 0) }
+        let h = FileOps.transfer([dir.appendingPathComponent("p/G")], to: mnt, move: true, policy: .skip, job: FileJob(label: "t"))
+        XCTAssertEqual(h.errors.count, 1); XCTAssertEqual(h.record.steps, [])
+        XCTAssertEqual(names("mnt/G"), ["1.txt", "2.txt", "3.txt"])
+        chflags(mnt.appendingPathComponent("G/2.txt").path, 0)
         // Too big to fit: the original must survive and nothing partial may remain.
         let big = file("big.bin", String(repeating: "q", count: 40_000_000))
         let f = FileOps.transfer([big], to: mnt, move: true, policy: .skip, job: FileJob(label: "t"))
         XCTAssertEqual(f.errors.count, 1)
         XCTAssertEqual(read("big.bin")?.count, 40_000_000)
         XCTAssertFalse(names("mnt").contains { $0.contains("partial") || $0 == "big.bin" })
+    }
+
+    // Cases found by review. Each one used to act on the wrong file.
+
+    func testTwoSourcesWithOneNameNeverReplaceEachOther() {
+        let a = file("a/x.txt", "A"), b = file("b/x.txt", "B"), y = file("y.txt", "new"); file("d/y.txt", "old")
+        for policy in [ConflictPolicy.replace, .merge, .skip] {
+            let d = folder("d-\(policy)"); file("d-\(policy)/y.txt", "old")
+            XCTAssertEqual(go([a, b, y], d, policy).errors, [])
+            XCTAssertEqual(read("d-\(policy)/x.txt"), "A"); XCTAssertEqual(read("d-\(policy)/x 2.txt"), "B")
+            XCTAssertEqual(read("d-\(policy)/y.txt"), policy == .skip ? "old" : "new")
+        }
+    }
+    func testMergingTwoFoldersWithOneNameKeepsBothFiles() {
+        file("a/F/x.txt", "A"); file("b/F/x.txt", "B"); file("d/F/z.txt", "Z")
+        XCTAssertEqual(go([dir.appendingPathComponent("a/F"), dir.appendingPathComponent("b/F")], dir.appendingPathComponent("d"), .merge).errors, [])
+        XCTAssertEqual(names("d/F"), ["x 2.txt", "x.txt", "z.txt"])
+    }
+    func testMergeTreatsAnAppAsOneThing() {
+        file("new/Foo.app/Contents/Info.plist", "new"); file("d/Foo.app/Contents/Info.plist", "old"); file("d/Foo.app/Contents/stale", "old")
+        XCTAssertEqual(go([dir.appendingPathComponent("new/Foo.app")], dir.appendingPathComponent("d"), .merge).errors, [])
+        XCTAssertEqual(names("d/Foo.app/Contents"), ["Info.plist"])
+    }
+    func testFailedUndoStepsComeBackForAnotherTry() {
+        let a = file("a.txt", "mine"), d = folder("d")
+        let r = go([a], d, move: true); file("a.txt", "in the way")
+        let u = undo(r.record)
+        XCTAssertEqual(u.errors.count, 1); XCTAssertEqual(u.failed, r.record.steps); XCTAssertEqual(read("d/a.txt"), "mine")
+        try! fm.removeItem(at: a)
+        XCTAssertEqual(undo(UndoRecord(label: "", steps: u.failed)).errors, []); XCTAssertEqual(read("a.txt"), "mine")
+    }
+    func testRenameOntoAHardLinkIsRefused() throws {
+        let a = file("a.txt"); try fm.linkItem(at: a, to: dir.appendingPathComponent("b.txt"))
+        XCTAssertThrowsError(try FileOps.rename(a, to: "b.txt"))
+        XCTAssertNoThrow(try FileOps.rename(a, to: "A.txt"))
+    }
+    func testZipKeepsBothNamesAndTags() throws {
+        let a = file("a/x.txt", "A"), b = file("b/x.txt", "B")
+        XCTAssertEqual(setxattr(a.path, "com.apple.metadata:_kMDItemUserTags", "tag", 3, 0, 0), 0)
+        let z = try Archive.zip([a, b], in: dir), out = folder("out")
+        let r = try Archive.extract(z.produced[0], in: out), got = r.produced[0]
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: got.path).sorted(), ["x 2.txt", "x.txt"])
+        XCTAssertEqual(try String(contentsOf: got.appendingPathComponent("x.txt"), encoding: .utf8), "A")
+        XCTAssertEqual(getxattr(got.appendingPathComponent("x.txt").path, "com.apple.metadata:_kMDItemUserTags", nil, 0, 0, 0), 3)
+        XCTAssertFalse(names().contains { $0.hasPrefix(".strata") })
+        XCTAssertNoThrow(try Archive.zip([a], in: dir))
+    }
+    func testDownloadedZipStaysQuarantinedAndInside() throws {
+        let z = dir.appendingPathComponent("evil.zip")
+        let py = "import zipfile,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\nz.writestr('../escaped.txt','x')\nz.writestr('ok.txt','y')\nz.close()"
+        XCTAssertEqual(try Shell.run("/usr/bin/python3", ["-c", py, z.path]).status, 0)
+        _ = try? Archive.extract(z, in: folder("out"))
+        XCTAssertFalse(names().contains("escaped.txt")); XCTAssertFalse(names("out").contains("escaped.txt"))
+        let safe = try Archive.zip([file("s.txt")], in: dir).produced[0]
+        XCTAssertEqual(setxattr(safe.path, "com.apple.quarantine", "0081;0;t;", 9, 0, 0), 0)
+        let r = try Archive.extract(safe, in: folder("out2"))
+        XCTAssertGreaterThan(getxattr(r.produced[0].path, "com.apple.quarantine", nil, 0, 0, 0), 0)
     }
 }

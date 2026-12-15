@@ -35,10 +35,18 @@ public enum Archive {
         let target = FileOps.uniqueURL(dir.appendingPathComponent(name + ".zip"))
         let temp = dir.appendingPathComponent(".strata-partial-\(UUID().uuidString).zip")
         defer { try? FileManager.default.removeItem(at: temp) }
-        var args = ["--no-mac-metadata", "-a", "-cf", temp.path]
-        // "./" keeps a file called "-x" or "@list" from being read as an option.
-        for u in items { args += ["-C", u.deletingLastPathComponent().path, "./" + u.lastPathComponent] }
-        let r = try Shell.run("/usr/bin/tar", args)
+        // ditto, as Finder uses, because tar drops tags and resource forks from a zip.
+        var args = ["-c", "-k", "--sequesterRsrc"]
+        let stage = dir.appendingPathComponent(".strata-partial-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: stage) }
+        if items.count == 1 { args += ["--keepParent", first.path] }
+        else {
+            // Several items are gathered first (free on APFS). Two with one name both get in.
+            try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+            for u in items { try FileOps.copy(u, to: FileOps.uniqueURL(stage.appendingPathComponent(u.lastPathComponent)), job: FileJob(label: "")) }
+            args.append(stage.path)
+        }
+        let r = try Shell.run("/usr/bin/ditto", args + [temp.path])
         guard r.status == 0 else { throw FileOpError(r.err.isEmpty ? "Compressing failed." : r.err) }
         try FileManager.default.moveItem(at: temp, to: target)
         return OpResult(record: UndoRecord(label: "Compress", steps: [.created(target)]), produced: [target])
@@ -50,7 +58,13 @@ public enum Archive {
         let temp = dir.appendingPathComponent(".strata-partial-\(UUID().uuidString)")
         try fm.createDirectory(at: temp, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: temp) }
-        let r = try Shell.run("/usr/bin/tar", ["-xf", archive.path, "-C", temp.path])
+        // ditto puts tags and resource forks back. Downloads go through tar, which passes the quarantine flag on to what it unpacks.
+        let own = archive.pathExtension.lowercased() == "zip" && getxattr(archive.path, "com.apple.quarantine", nil, 0, 0, 0) < 0
+        var r = try Shell.run(own ? "/usr/bin/ditto" : "/usr/bin/tar", own ? ["-x", "-k", archive.path, temp.path] : ["-xf", archive.path, "-C", temp.path])
+        if own, r.status != 0 {
+            try fm.removeItem(at: temp); try fm.createDirectory(at: temp, withIntermediateDirectories: false)
+            r = try Shell.run("/usr/bin/tar", ["-xf", archive.path, "-C", temp.path])
+        }
         guard r.status == 0 else { throw FileOpError(r.err.isEmpty ? "This archive couldn’t be opened." : r.err) }
         let inside = try fm.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil).filter { $0.lastPathComponent != "__MACOSX" }
         let target: URL

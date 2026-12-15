@@ -76,6 +76,12 @@ enum Driver {
             print("note \(t.items.count) items in \(Int(Date().timeIntervalSince(a) * 1000)) ms")
         case "mapped": let a = Date(); for _ in 0..<1200 where t.map == nil { try? await Task.sleep(for: .milliseconds(50)) }
             print("note map ready after \(Int(Date().timeIntervalSince(a) * 1000)) ms, \(t.map.map { Fmt.bytes($0.bytes) } ?? "none")")
+        case "make": FileManager.default.createFile(atPath: arg, contents: Data("x".utf8))
+        case "quick":
+            // Expands a folder and fails if the window froze over it.
+            let a = Date(); if let f = t.shown.first(where: { $0.name == arg }) { t.expand(f.path); t.refilter() }
+            try? await Task.sleep(for: .milliseconds(60)); let ms = Int(Date().timeIntervalSince(a) * 1000)
+            print("note \(arg) opened in \(ms) ms"); expect(ms < 1500, line, "\(ms) ms"); t.collapse(t.path! + "/" + arg); t.refilter()
         case "about": w.about = arg == "yes"
         case "ask": w.assistant.ask(arg, tab: t)
         case "answered":

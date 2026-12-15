@@ -20,6 +20,8 @@ public struct UndoRecord: Sendable {
     }
     public var label: String
     public var steps: [Step]
+    /// Set when some of it failed once already, so a hopeless step is not offered for ever.
+    public var retried = false
     public init(label: String, steps: [Step] = []) { self.label = label; self.steps = steps }
 }
 
@@ -28,6 +30,8 @@ public struct OpResult: Sendable {
     public var errors: [String] = []
     /// Where things ended up, for selecting afterwards.
     public var produced: [URL] = []
+    /// From undo: the steps that could not be reversed this time, oldest first.
+    public var failed: [UndoRecord.Step] = []
     public init(record: UndoRecord, errors: [String] = [], produced: [URL] = []) {
         self.record = record; self.errors = errors; self.produced = produced
     }
@@ -81,6 +85,15 @@ public enum FileOps {
         guard lstat(a.path, &x) == 0, lstat(b.path, &y) == 0 else { return false }
         return x.st_dev == y.st_dev && x.st_ino == y.st_ino
     }
+
+    /// One directory entry, perhaps under another letter case. Two hard links to one file are not that.
+    static func sameEntry(_ a: URL, _ b: URL) -> Bool {
+        func key(_ u: URL) -> String { u.lastPathComponent.precomposedStringWithCanonicalMapping.lowercased() }
+        return sameFile(a, b) && key(a) == key(b)
+    }
+
+    /// Apps and document bundles are folders on disk, but one thing to the person.
+    static func isPackage(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false }
 
     static func isRealDirectory(_ url: URL) -> Bool {
         var st = stat()
@@ -154,11 +167,12 @@ public enum FileOps {
         let total = slow.reduce(Int64(0)) { $0 + FolderScanner.quickSize($1, cancelled: { job.isCancelled }) }
         job.update { $0.total = total }
 
+        var placed = Set<String>()
         for src in sources {
             guard job.checkpoint() else { break }
             job.update { $0.current = src.lastPathComponent }
             do {
-                try transferOne(src, into: dest, move: move, policy: policy, job: job, result: &result)
+                try transferOne(src, into: dest, move: move, policy: policy, job: job, result: &result, placed: &placed)
             } catch is CancellationError {
                 break
             } catch {
@@ -180,7 +194,7 @@ public enum FileOps {
     }
 
     private static func transferOne(_ src: URL, into dest: URL, move: Bool, policy: ConflictPolicy,
-                                    job: FileJob, result: inout OpResult) throws {
+                                    job: FileJob, result: inout OpResult, placed: inout Set<String>) throws {
         guard exists(src) else { throw FileOpError("It is no longer there.") }
         if isRealDirectory(src), isInside(dest, src) {
             throw FileOpError("A folder can’t be put inside itself.")
@@ -193,11 +207,12 @@ public enum FileOps {
                 if move { return }
                 target = uniqueURL(target, copy: true)
             } else {
-                switch policy {
+                // Something this same operation just put there is never what the person agreed to replace.
+                switch placed.contains(target.path.lowercased()) ? .keepBoth : policy {
                 case .skip: return
                 case .keepBoth: target = uniqueURL(target)
-                case .merge where isRealDirectory(src) && isRealDirectory(target):
-                    try merge(src, into: target, move: move, job: job, result: &result)
+                case .merge where isRealDirectory(src) && isRealDirectory(target) && !isPackage(src) && !isPackage(target):
+                    try merge(src, into: target, move: move, job: job, result: &result, placed: &placed)
                     return
                 case .replace, .merge:
                     // Replacing /a/b with /a/b/b would throw away the very thing being moved.
@@ -209,6 +224,7 @@ public enum FileOps {
             }
         }
 
+        placed.insert(target.path.lowercased())
         if move, lstatDev(src) == device(dest) {
             if let d = displaced { try result.record.steps.append(trashStep(d)) }
             try fm.moveItem(at: src, to: target)
@@ -230,8 +246,10 @@ public enum FileOps {
                     try fm.removeItem(at: src)
                     result.record.steps.append(.moved(from: src, to: target))
                 } catch {
-                    result.record.steps.append(.created(target))
                     result.produced.append(target)
+                    // A folder may be half removed by now, which makes the copy the only whole one. Undo must not touch it.
+                    if isRealDirectory(src) { throw FileOpError("Copied in full, but some of the original could not be removed. Keep the copy. \(error.localizedDescription)") }
+                    result.record.steps.append(.created(target))
                     throw FileOpError("Copied, but the original could not be removed. \(error.localizedDescription)")
                 }
             } else {
@@ -241,13 +259,13 @@ public enum FileOps {
         result.produced.append(target)
     }
 
-    private static func merge(_ src: URL, into target: URL, move: Bool, job: FileJob, result: inout OpResult) throws {
+    private static func merge(_ src: URL, into target: URL, move: Bool, job: FileJob, result: inout OpResult, placed: inout Set<String>) throws {
         let children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil)
         let before = result.errors.count
         for child in children {
             guard job.checkpoint() else { throw CancellationError() }
             do {
-                try transferOne(child, into: target, move: move, policy: .merge, job: job, result: &result)
+                try transferOne(child, into: target, move: move, policy: .merge, job: job, result: &result, placed: &placed)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -339,7 +357,7 @@ public enum FileOps {
         try validate(name: name)
         let target = url.deletingLastPathComponent().appendingPathComponent(name)
         // Same file under a different case is a legitimate rename on a case-insensitive disk.
-        if exists(target), !sameFile(url, target) { throw FileOpError("“\(name)” already exists here.") }
+        if exists(target), !sameEntry(url, target) { throw FileOpError("“\(name)” already exists here.") }
         guard Darwin.rename(url.path, target.path) == 0 else { throw FileOpError(String(cString: strerror(errno))) }
         return OpResult(record: UndoRecord(label: "Rename", steps: [.moved(from: url, to: target)]), produced: [target])
     }
@@ -392,7 +410,7 @@ public enum FileOps {
                     try fm.moveItem(at: inTrash, to: original)
                     r.record.steps.append(.created(original)); r.produced.append(original)
                 }
-            } catch { r.errors.append(error.localizedDescription) }
+            } catch { r.errors.append(error.localizedDescription); r.failed.insert(step, at: 0) }
         }
         return r
     }

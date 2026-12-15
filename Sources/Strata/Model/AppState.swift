@@ -42,6 +42,7 @@ final class AppState {
     var jobs: [RunningJob] = []
     var undoStack: [UndoRecord] = []
     var redoStack: [UndoRecord] = []
+    var undoing = false
     /// Visit counts with the last visit, for ranking jump targets.
     var visits: [String: [Double]] { didSet { save(visits, "visits") } }
     var cutPaths: Set<String> = []

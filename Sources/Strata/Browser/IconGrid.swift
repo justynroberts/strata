@@ -55,6 +55,7 @@ struct IconGrid: NSViewRepresentable {
 
         func update(_ g: IconGrid) {
             p = g
+            if NameField.isEditing(in: view) { return }
             let stats = StatsStore.shared.revision
             if g.size != lastSize { lastSize = g.size; view.collectionViewLayout?.invalidateLayout(); if lastRevision == g.revision { view.reloadData() } }
             if g.revision != lastRevision {
@@ -90,6 +91,8 @@ struct IconGrid: NSViewRepresentable {
         }
         func item(at i: Int) -> FileItem? { items.indices.contains(i) ? items[i] : nil }
 
+        func collectionView(_ c: NSCollectionView, draggingSession s: NSDraggingSession, willBeginAt pt: NSPoint, forItemsAt i: Set<IndexPath>) { Interaction.dragging = true }
+        func collectionView(_ c: NSCollectionView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, dragOperation o: NSDragOperation) { Interaction.dragging = false }
         func collectionView(_ c: NSCollectionView, numberOfItemsInSection s: Int) -> Int { items.count }
         func collectionView(_ c: NSCollectionView, itemForRepresentedObjectAt i: IndexPath) -> NSCollectionViewItem {
             let t = c.makeItem(withIdentifier: .init("tile"), for: i) as! Tile

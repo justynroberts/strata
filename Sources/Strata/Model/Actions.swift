@@ -7,12 +7,23 @@ import StrataCore
 enum Actions {
     static var app: AppState { .shared }
 
-    static func finish(_ r: OpResult, _ w: WindowModel, said: String? = nil, select: Bool = true) {
+    /// What was selected where when an operation began, to tell whether the person has moved on since.
+    struct Before {
+        let at = Date(); let tabs: [(tab: BrowserTab, path: String?, selection: Set<String>)]
+        @MainActor init(_ w: WindowModel) { tabs = w.panes.map { ($0.tab, $0.tab.path, $0.tab.selection) } }
+        /// Results may be selected only where nobody has touched anything, and never under the keyboard after a long wait.
+        @MainActor func untouched(_ t: BrowserTab, _ w: WindowModel) -> Bool {
+            guard let b = tabs.first(where: { $0.tab === t }), b.path == t.path, b.selection == t.selection else { return false }
+            return Date().timeIntervalSince(at) < 1 || w.tab !== t
+        }
+    }
+
+    static func finish(_ r: OpResult, _ w: WindowModel, said: String? = nil, select: Bool = true, before: Before? = nil) {
         app.push(r.record)
         for win in app.windows { for p in win.panes { p.tab.load() } }
         if select, !r.produced.isEmpty {
             let dirs = Set(r.produced.map { $0.deletingLastPathComponent().path })
-            for p in w.panes where p.tab.path.map(dirs.contains) == true {
+            for p in w.panes where p.tab.path.map(dirs.contains) == true && before?.untouched(p.tab, w) != false {
                 p.tab.selection = Set(r.produced.map(\.path)); p.tab.reveal = r.produced.first?.path
             }
         }
@@ -37,7 +48,7 @@ enum Actions {
 
     // MARK: Copy and move
 
-    static func transfer(_ sources: [URL], to dest: URL, move: Bool, _ w: WindowModel, after: (@MainActor () -> Void)? = nil) {
+    static func transfer(_ sources: [URL], to dest: URL, move: Bool, _ w: WindowModel, after: (@MainActor (OpResult) -> Void)? = nil) {
         guard !sources.isEmpty else { return }
         // Selecting a folder and something inside it must not move the inner item twice.
         let paths = Set(sources.map(\.path))
@@ -66,22 +77,23 @@ enum Actions {
             let job = FileJob(label: "\(move ? "Moving" : "Copying") \(top.count == 1 ? top[0].lastPathComponent : n)")
             let run = RunningJob(job, detail: "to \(Fmt.name(dest.path))")
             app.start(run)
-            let chosen = policy
+            let chosen = policy, before = Before(w)
             let r = await Task.detached(priority: .userInitiated) { FileOps.transfer(top, to: dest, move: move, policy: chosen, job: job) }.value
             app.finish(run)
-            finish(r, w, said: job.isCancelled ? "Stopped. \(Fmt.count(r.produced.count, "item")) already done." : "\(move ? "Moved" : "Copied") \(Fmt.count(r.produced.count, "item")) to \(Fmt.name(dest.path))")
-            after?()
+            finish(r, w, said: job.isCancelled ? "Stopped. \(Fmt.count(r.produced.count, "item")) already done." : "\(move ? "Moved" : "Copied") \(Fmt.count(r.produced.count, "item")) to \(Fmt.name(dest.path))", before: before)
+            after?(r)
         }
     }
 
     static func background(_ label: String, _ w: WindowModel, said: String, _ work: @escaping @Sendable () throws -> OpResult) {
         let run = RunningJob(FileJob(label: label), detail: "")
         app.start(run)
+        let before = Before(w)
         Task {
             let r = await Task.detached(priority: .userInitiated) { Result { try work() } }.value
             app.finish(run)
             switch r {
-            case let .success(v): finish(v, w, said: said)
+            case let .success(v): finish(v, w, said: said, before: before)
             case let .failure(e): alert(w, "\(label) didn’t work", e.localizedDescription)
             }
         }
@@ -106,7 +118,13 @@ enum Actions {
         let pb = NSPasteboard.general, list = urls(pb)
         if !list.isEmpty {
             let cut = !app.cutPaths.isEmpty && app.cutChange == pb.changeCount
-            transfer(list, to: dest, move: move || cut, w) { if cut { app.cutPaths = []; pb.clearContents() } }
+            let here = cut ? list.filter(FileOps.exists) : list
+            transfer(here, to: dest, move: move || cut, w) { _ in
+                // Skipped and failed items stay cut. Anything copied in the meantime stays on the clipboard.
+                guard cut, app.cutChange == pb.changeCount else { return }
+                app.cutPaths = app.cutPaths.filter { FileOps.exists(URL(fileURLWithPath: $0)) }
+                if app.cutPaths.isEmpty { pb.clearContents() }
+            }
         } else if let png = pb.data(forType: .png) ?? pb.data(forType: .tiff).flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }) {
             attempt(w) { finish(try FileOps.newFile(in: dest, name: "Pasted image.png", data: png), w, said: "Saved the copied image here") }
         } else if let s = pb.string(forType: .string), !s.isEmpty {
@@ -123,11 +141,13 @@ enum Actions {
     static func trash(_ files: [FileItem], _ w: WindowModel) {
         guard !files.isEmpty else { return }
         let urls = files.map(\.url)
-        let next = neighbour(of: files, in: w.tab)
+        let tab = w.tab, at = tab.path, gone = Set(files.map(\.path))
+        let next = neighbour(of: files, in: tab)
         Task {
             let r = await Task.detached { FileOps.trash(urls) }.value
             finish(r, w, said: "Moved \(Fmt.count(r.record.steps.count, "item")) to the Trash", select: false)
-            if r.errors.isEmpty { w.tab.selection = next.map { [$0] } ?? [] }
+            // The person may have gone elsewhere by now. Only this list, and only if they picked nothing new.
+            if r.errors.isEmpty, tab.path == at, tab.selection.isSubset(of: gone) { tab.selection = next.map { [$0] } ?? [] }
         }
     }
     static func neighbour(of files: [FileItem], in tab: BrowserTab) -> String? {
@@ -147,11 +167,20 @@ enum Actions {
         }
     }
 
+    /// One at a time: undoing an older step while a newer one is half undone would work on half a folder.
     static func undo(_ w: WindowModel, redo: Bool) {
+        guard !app.undoing else { w.say("Still \(redo ? "redoing" : "undoing") the last one"); return }
         guard let r = redo ? app.redoStack.popLast() : app.undoStack.popLast() else { return }
+        app.undoing = true
         Task {
             let back = await Task.detached { FileOps.undo(r) }.value
-            if redo { app.undoStack.append(back.record) } else if !back.record.steps.isEmpty { app.redoStack.append(back.record) }
+            app.undoing = false
+            if !back.record.steps.isEmpty { if redo { app.undoStack.append(back.record) } else { app.redoStack.append(back.record) } }
+            // What failed can be tried once more, for example after making room on the disk.
+            if !back.failed.isEmpty, !r.retried {
+                var again = UndoRecord(label: r.label, steps: back.failed); again.retried = true
+                if redo { app.redoStack.append(again) } else { app.undoStack.append(again) }
+            }
             for win in app.windows { for p in win.panes { p.tab.load() } }
             if back.errors.isEmpty { w.say("\(redo ? "Redid" : "Undid") \(r.label)") }
             else { alert(w, "Some of that couldn’t be \(redo ? "redone" : "undone")", back.errors.prefix(8).joined(separator: "\n")) }

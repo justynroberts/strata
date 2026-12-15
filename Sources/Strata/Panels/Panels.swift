@@ -248,11 +248,18 @@ struct Palette: View {
         if q.hasPrefix("/") || q.hasPrefix("~") {
             let full = (q as NSString).expandingTildeInPath, ends = q.hasSuffix("/") || q == "~"
             let dir = ends ? full : (full as NSString).deletingLastPathComponent, part = ends ? "" : (full as NSString).lastPathComponent.lowercased()
+            let asked = q
+            Task {
+              // Off the main thread: the path may be on a server that has gone away.
+              let found = await Task.detached { () -> [String] in
             var isDir: ObjCBool = false
             var out = FileManager.default.fileExists(atPath: full, isDirectory: &isDir) && isDir.boolValue ? [full] : []
             let kids = (try? DirectoryLoader.load(URL(fileURLWithPath: dir), showHidden: part.hasPrefix("."))) ?? []
             out += kids.filter { $0.isBrowsable && $0.name.lowercased().hasPrefix(part) }.map(\.path).filter { $0 != full }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            rows = out.prefix(60).map(folder)
+                return Array(out.prefix(60))
+              }.value
+              if asked == q { rows = found.map(folder) }
+            }
             return
         }
         var seen = Set<String>(), scored: [(Double, Entry)] = []

@@ -201,10 +201,10 @@ struct Sidebar: View {
         }
         .onDrop(of: drop != nil || trash ? [.fileURL] : [], isTargeted: Binding(get: { over == title }, set: { over = $0 ? title : over == title ? nil : over })) { _ in
             let urls = Actions.urls(NSPasteboard(name: .drag))
-            if trash { Actions.trash(urls.compactMap { FileItem(url: $0) }, w) }
+            if trash { guard Interaction.dragging else { return false }; Actions.trash(urls.compactMap { FileItem(url: $0) }, w) }
             else if let d = drop {
-                let dest = URL(fileURLWithPath: d), opt = NSEvent.modifierFlags.contains(.option)
-                Actions.transfer(urls, to: dest, move: !opt && urls.first.flatMap(FileOps.device) == FileOps.device(dest), w)
+                let dest = URL(fileURLWithPath: d)
+                Actions.transfer(urls, to: dest, move: Interaction.moves(urls, to: dest), w)
             }
             return true
         }
@@ -402,7 +402,7 @@ struct PathBar: View {
                     .layoutPriority(x.1 == tab.path ? 2 : Double(i) * 0.1)
                     .dropDestination(for: URL.self) { urls, _ in
                         let d = URL(fileURLWithPath: x.1)
-                        Actions.transfer(urls, to: d, move: !NSEvent.modifierFlags.contains(.option) && urls.first.flatMap(FileOps.device) == FileOps.device(d), w); return true
+                        Actions.transfer(urls, to: d, move: Interaction.moves(urls, to: d), w); return true
                     }
             }
             Spacer(minLength: 4)
@@ -704,6 +704,6 @@ struct TrayBar: View {
         guard let d = w.tab.url else { return }
         let gone = app.tray.filter { !FileOps.exists($0) }
         if !gone.isEmpty { app.tray.removeAll { u in gone.contains(u) }; w.say("\(Fmt.count(gone.count, "item")) had already moved and left the tray") }
-        Actions.transfer(app.tray, to: d, move: move, w) { app.tray.removeAll { !FileOps.exists($0) || !move } }
+        Actions.transfer(app.tray, to: d, move: move, w) { _ in app.tray.removeAll { !FileOps.exists($0) || !move } }
     }
 }

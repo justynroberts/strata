@@ -44,7 +44,7 @@ final class BrowserTab: Identifiable {
     /// Changes whenever `shown` or an expanded folder does; the AppKit views reload on it.
     private(set) var revision = 0
     var selection: Set<String> = []
-    var mode: ViewMode { didSet { defaults.set(mode.rawValue, forKey: "mode"); if mode == .map { loadMap() } } }
+    var mode: ViewMode { didSet { defaults.set(mode.rawValue, forKey: "mode"); if mode == .map { loadMap() } else if oldValue == .map { dropUnseen() } } }
     var sort: FileSort { didSet { if let d = try? JSONEncoder().encode(sort) { defaults.set(d, forKey: "sort") }; refilter() } }
     var iconSize: Double { didSet { defaults.set(iconSize, forKey: "iconSize") } }
 
@@ -61,7 +61,8 @@ final class BrowserTab: Identifiable {
     /// The item views should scroll to.
     var reveal: String?
 
-    private(set) var children: [String: [FileItem]] = [:]
+    private(set) var children: [String: [FileItem]] = [:] { didSet { sortedCache = [:] } }
+    @ObservationIgnored private var sortedCache: [String: [FileItem]] = [:]
     private(set) var expanded: Set<String> = []
 
     private(set) var map: DiskNode?
@@ -227,14 +228,10 @@ final class BrowserTab: Identifiable {
             expanded = expanded.intersection(kids.keys)
             index = Dictionary((list + kids.values.flatMap { $0 }).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
             refilter()
-            if found == nil, !list.isEmpty || path != nil {
-                let alive = selection.filter { index[$0] != nil || FileManager.default.fileExists(atPath: $0) }
-                if alive != selection { selection = alive }
-            }
             if found != nil { search() }
             measure()
         case let .failure(e):
-            items = []; shown = []; revision += 1
+            items = []; shown = []; selection = []; revision += 1
             let code = (e as NSError).code
             // EPERM is macOS privacy, which Full Disk Access fixes. EACCES is ordinary permissions, which it does not.
             let posix = ((e as NSError).userInfo[NSUnderlyingErrorKey] as? NSError)?.code
@@ -250,16 +247,32 @@ final class BrowserTab: Identifiable {
         if found == nil, !query.isEmpty { let q = SearchQuery(query); list = list.filter(q.matches) }
         let keep = location == .recents && found == nil
         shown = keep ? list : sort.sort(list, foldersFirst: app.foldersFirst) { stats[$0]?.bytes }
-        // Nothing may stay selected once a filter hides it, or Trash would act on something unseen.
-        if isSearching, !selection.isEmpty {
-            let visible = selection.intersection(shown.map(\.path))
-            if visible != selection { selection = visible }
-        }
+        sortedCache = [:]
+        dropUnseen()
         revision += 1
     }
+    /// Nothing stays selected once it is out of sight, or Trash would act on something the person can't see.
+    private func dropUnseen() {
+        guard !loading, !selection.isEmpty else { return }
+        // The map shows every level at once.
+        if mode == .map, !isSearching {
+            let there = selection.filter { index[$0] != nil || FileOps.exists(URL(fileURLWithPath: $0)) }
+            if there != selection { selection = there }
+            return
+        }
+        var seen = Set<String>()
+        func visit(_ l: [FileItem]) { for f in l { seen.insert(f.path); if !isSearching, expanded.contains(f.path), let k = children[f.path] { visit(k) } } }
+        visit(shown)
+        let left = selection.intersection(seen)
+        if left != selection { selection = left }
+    }
     func sortedChildren(_ p: String) -> [FileItem] {
+        // Asked for once per row, so it is sorted once per change.
+        if let hit = sortedCache[p] { return hit }
         let stats = StatsStore.shared.stats
-        return sort.sort(children[p] ?? [], foldersFirst: AppState.shared.foldersFirst) { stats[$0]?.bytes }
+        let list = sort.sort(children[p] ?? [], foldersFirst: AppState.shared.foldersFirst) { stats[$0]?.bytes }
+        sortedCache[p] = list
+        return list
     }
 
     func expand(_ p: String) {
@@ -271,6 +284,7 @@ final class BrowserTab: Identifiable {
     }
     func collapse(_ p: String) {
         for e in expanded where e == p || e.hasPrefix(p + "/") { expanded.remove(e); children[e] = nil }
+        dropUnseen()
     }
 
     // MARK: Search

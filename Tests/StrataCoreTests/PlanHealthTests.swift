@@ -3,6 +3,17 @@ import XCTest
 @testable import StrataCore
 
 final class PlanHealthTests: TempCase {
+    func testPlanCannotLeaveThroughALinkItRenamedItself() throws {
+        let t = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("strata-\(UUID().uuidString)"), f = t.appendingPathComponent("f"), out = t.appendingPathComponent("out")
+        defer { try? FileManager.default.removeItem(at: t) }
+        for d in [f, out] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        try Data("x".utf8).write(to: f.appendingPathComponent("a.txt"))
+        try FileManager.default.createSymbolicLink(at: f.appendingPathComponent("Elsewhere"), withDestinationURL: out)
+        let p = FilePlan(.init(reply: "", actions: [.init(op: "rename", source: "Elsewhere", target: "Docs"), .init(op: "move", source: "a.txt", target: "Docs")]), folder: f, names: ["Elsewhere", "a.txt"])
+        XCTAssertEqual(p.run(job: FileJob(label: "")).errors.count, 1)
+        XCTAssertTrue(FileOps.exists(f.appendingPathComponent("a.txt"))); XCTAssertFalse(FileOps.exists(out.appendingPathComponent("a.txt")))
+    }
+
     func plan(_ a: [(String, String, String)]) -> FilePlan {
         FilePlan(.init(reply: "", actions: a.map { .init(op: $0.0, source: $0.1, target: $0.2) }), folder: dir, names: Set(names()))
     }

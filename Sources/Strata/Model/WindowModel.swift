@@ -56,7 +56,10 @@ final class WindowModel {
         sidebar = defaults.object(forKey: "sidebar") as? Bool ?? true
         inspector = defaults.object(forKey: "inspector") as? Bool ?? false
         func saved(_ k: String) -> [Location] {
-            (defaults.stringArray(forKey: k) ?? []).filter { FileManager.default.fileExists(atPath: $0) }.map(Location.folder)
+            (defaults.stringArray(forKey: k) ?? []).filter {
+                // Asking about a server that has gone away can hang, so those tabs open and say so themselves.
+                $0.hasPrefix("/Volumes/") || FileManager.default.fileExists(atPath: $0)
+            }.map(Location.folder)
         }
         let h = NSHomeDirectory()
         if let s = start { panes = [Pane([s]), Pane([.folder(h)])] }

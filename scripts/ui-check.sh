@@ -25,6 +25,7 @@ printf 'let x = 1\n' > "$A/script.swift"; touch "$A/.hidden"
 printf old > "$B/Website/old.txt"
 if command -v git >/dev/null; then (cd "$A" && git init -q -b main && git add Notes.md Budget.csv && git -c user.name=t -c user.email=t@t commit -qm x && echo more >> Notes.md); fi
 
+mkdir -p "$T/Outer/Big"; (cd "$T/Outer/Big" && for i in $(seq 1 3000); do : > "file $i.txt"; done)
 S="$T/script"; shot() { [ -n "$SHOTS" ] && echo "shot $SHOTS/$1.png" || true; }
 {
 echo "size 1360x840"; echo "go $A"; echo "other $B"; echo "wait 1.5"; shot 01-list
@@ -50,6 +51,13 @@ echo "# search"
 echo "query kind:image"; echo "shown Photo 1.jpg,Photo 2.jpg,Photo 3.jpg"; echo "query beach"; echo "scope Subfolders"; echo "wait 1"; shot 03-search; echo "query "; echo "wait 0.3"
 echo "# a filter must never leave something hidden selected"
 echo "select Website"; echo "query beach"; echo "wait 1"; echo "selected "; echo "query "; echo "wait 0.3"
+echo "query beach"; echo "scope Subfolders"; echo "wait 1"; echo "select Beach 1.jpg"; echo "query "; echo "wait 0.5"; echo "selected "
+echo "# a finished operation must not change what was picked in the meantime"
+echo "select Plans"; echo "cmd trash"; echo "pane 1"; echo "select Website"; echo "wait 1.5"; echo "selected Website"; echo "key cmd+z"; echo "wait 1"; echo "pane 0"; echo "exists $A/Plans"
+echo "# the folder changing must not end a rename"
+echo "select Notes.md"; echo "key F2"; echo "wait 0.5"; echo "type Hal"; echo "make $A/arrived.txt"; echo "wait 1.5"; echo "focus NSTextView"; echo "exists $A/Notes.md"; echo "type f"; echo "key return"; echo "wait 1"; echo "exists $A/Half.md"; echo "key cmd+z"; echo "wait 1"; echo "exists $A/Notes.md"
+echo "# a big folder"
+echo "go $T/Outer"; echo "wait 0.8"; echo "quick Big"; echo "go $A"; echo "wait 0.8"
 echo "# drag and drop"
 echo "drop Budget.csv,script.swift > Holiday"; echo "idle"; echo "exists $A/Holiday/Budget.csv"; echo "missing $A/Budget.csv"; echo "key cmd+z"; echo "wait 1"; echo "exists $A/Budget.csv"
 echo "drop Website > Website"; echo "idle"; echo "exists $A/Website/src"

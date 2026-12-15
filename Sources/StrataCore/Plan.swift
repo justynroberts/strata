@@ -91,6 +91,8 @@ public struct FilePlan: Sendable {
         let fm = FileManager.default
         func take(_ r: OpResult) { out.record.steps += r.record.steps; out.errors += r.errors; out.produced += r.produced }
         func ensure(_ rel: String) throws -> URL {
+            // Checked again here: an earlier step may have put a link where there was nothing.
+            if let l = Self.linkOnTheWay(rel, folder) { throw FileOpError("“\(l)” is a link to somewhere else.") }
             var u = folder
             for p in rel.split(separator: "/") {
                 u.appendPathComponent(String(p))

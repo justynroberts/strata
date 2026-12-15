@@ -82,6 +82,8 @@ struct FileTable: NSViewRepresentable {
 
         func update(_ t: FileTable) {
             p = t
+            // Reloading now would apply a half-typed name. The rename ending brings us back here.
+            if NameField.isEditing(in: view) { return }
             applying = true
             defer { applying = false }
             let stats = StatsStore.shared.revision
@@ -146,7 +148,9 @@ struct FileTable: NSViewRepresentable {
         }
         func outlineView(_ o: NSOutlineView, child i: Int, ofItem item: Any?) -> Any {
             guard let n = item as? Node else { return roots[i] }
-            let f = p.tab.sortedChildren(n.item.path)[i]
+            let kids = p.tab.sortedChildren(n.item.path)
+            guard kids.indices.contains(i) else { return n }
+            let f = kids[i]
             if let hit = nodes[f.path] { return hit }
             let c = Node(f); nodes[f.path] = c; return c
         }
@@ -219,8 +223,8 @@ struct FileTable: NSViewRepresentable {
             act.activate()
             return target(item).map { Interaction.drop(info, on: $0, p.window) } ?? false
         }
-        func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, willBeginAt pt: NSPoint, forItems: [Any]) { view.isDragging = true }
-        func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, operation: NSDragOperation) { view.isDragging = false }
+        func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, willBeginAt pt: NSPoint, forItems: [Any]) { view.isDragging = true; Interaction.dragging = true }
+        func outlineView(_ o: NSOutlineView, draggingSession s: NSDraggingSession, endedAt pt: NSPoint, operation: NSDragOperation) { view.isDragging = false; Interaction.dragging = false }
     }
 
     final class Outline: NSOutlineView {

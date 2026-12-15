@@ -185,6 +185,10 @@ final class NameField: NSTextField, NSTextFieldDelegate {
         let base = folder ? stringValue : (stringValue as NSString).deletingPathExtension
         currentEditor()?.selectedRange = NSRange(location: 0, length: (base as NSString).length)
     }
+    static func isEditing(in v: NSView) -> Bool {
+        guard let t = v.window?.firstResponder as? NSTextView, t.isFieldEditor, let f = (t.delegate as AnyObject?) as? NameField else { return false }
+        return f.editing && f.isDescendant(of: v)
+    }
     private func end(_ v: String?) {
         guard editing else { return }
         editing = false
@@ -200,6 +204,15 @@ final class NameField: NSTextField, NSTextFieldDelegate {
 }
 
 extension Interaction {
+    /// A drag that started in this app. SwiftUI drop targets can't see whether another app offered a copy only,
+    /// so from elsewhere they copy unless Command is held.
+    static var dragging = false
+    static func moves(_ urls: [URL], to d: URL) -> Bool {
+        let k = NSEvent.modifierFlags
+        if k.contains(.option) { return false }
+        if k.contains(.command) { return true }
+        return dragging && urls.first.flatMap(FileOps.device) == FileOps.device(d)
+    }
     func rename(_ f: FileItem, to name: String?, then focus: NSView?) {
         tab.renaming = nil
         if let n = name { Actions.attempt(window) { Actions.finish(try FileOps.rename(f.url, to: n), window) } }
