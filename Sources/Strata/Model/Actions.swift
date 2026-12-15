@@ -123,7 +123,7 @@ enum Actions {
             transfer(here, to: dest, move: move || cut, w) { r in
                 // Skipped and failed items stay cut. Anything copied in the meantime stays on the clipboard.
                 guard cut, app.cutChange == pb.changeCount else { return }
-                app.cutPaths = app.cutPaths.filter { Remote.isRemote($0) ? !r.errors.isEmpty || r.produced.isEmpty : FileOps.exists(URL(fileURLWithPath: $0)) }
+                app.cutPaths = app.cutPaths.filter { p in Remote.isRemote(p) ? !r.finished.contains { $0.path == p } : FileOps.exists(URL(fileURLWithPath: p)) }
                 if app.cutPaths.isEmpty { pb.clearContents() }
             }
         } else if let png = pb.data(forType: .png) ?? pb.data(forType: .tiff).flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }) {

@@ -298,4 +298,82 @@ final class RemoteTests: XCTestCase {
         _ = try await Task.detached { try DirectoryLoader.load(u, showHidden: false) }.value
         XCTAssertLessThan(Date().timeIntervalSince(t), 1)
     }
+
+    /// Every file from the folder is refused, not only the first.
+    func testSeveralFilesMovedOntoThemselves() throws {
+        for n in ["x", "y", "z"] { put(far, "S/" + n, n) }
+        try fm.createSymbolicLink(atPath: near.path + "/mount", withDestinationPath: far.path + "/S")
+        let alias = URL(fileURLWithPath: Remote.path("other", near.path + "/mount")), real = ["x", "y", "z"].map { r("S/" + $0) }
+        for p in [ConflictPolicy.replace, .merge, .keepBoth] {
+            for (s, d) in [(real, alias), (real, near.appendingPathComponent("mount")), (["x", "y", "z"].map { alias.appendingPathComponent($0) }, r("S")), (["x", "y", "z"].map { far.appendingPathComponent("S/" + $0) }, alias)] {
+                XCTAssertEqual(go(s, d, move: true, p).errors.count, 3); XCTAssertEqual(names(far.appendingPathComponent("S")), ["x", "y", "z"])
+            }
+        }
+    }
+    func testOneFailedSignInIsEnough() {
+        nonisolated(unsafe) var tries = 0
+        SFTPPool.shared.open = { _ in tries += 1; return try SFTP(command: ["/bin/sh", "-c", "echo 'Permission denied.' >&2; exit 255"]) }
+        let many = (0..<12).map { r("f\($0)") }
+        func once(_ what: String, _ e: [String]) { XCTAssertEqual(tries, 1, what); XCTAssertEqual(e, ["f0: Permission denied.", "11 more were not tried."], what); tries = 0 }
+        once("copy", go(many, near).errors); once("delete", FileOps.delete(many)); once("open", FileOps.copiesToRead(many, in: near, job: FileJob(label: "")).errors)
+        let u = FileOps.undo(UndoRecord(label: "", steps: many.map { .moved(from: $0, to: $0.appendingPathExtension("x")) }))
+        XCTAssertEqual(tries, 1); XCTAssertEqual(u.errors, ["Permission denied."]); XCTAssertEqual(u.failed.count, 12)
+    }
+    /// The server goes quiet between the two renames, the person cancels, and it can't be reached again.
+    func testCancelStillSaysWhereTheOldFileWent() {
+        put(far, "x", "old"); let x = put(near, "x", "new")
+        let py = """
+        import sys,struct,subprocess,threading,os,time
+        k=subprocess.Popen(['/usr/libexec/sftp-server'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+        def back():
+            while True:
+                b=os.read(k.stdout.fileno(),65536)
+                if not b: os._exit(0)
+                os.write(1,b)
+        threading.Thread(target=back,daemon=True).start()
+        n=0; i=sys.stdin.buffer
+        while True:
+            h=i.read(4)
+            if len(h)<4: break
+            p=i.read(struct.unpack('>I',h)[0])
+            if p[0]==18:
+                n+=1
+                if n==2: time.sleep(60)
+            k.stdin.write(h+p); k.stdin.flush()
+        """
+        nonisolated(unsafe) var first = true
+        SFTPPool.shared.open = { _ in defer { first = false }; return try SFTP(command: first ? ["/usr/bin/python3", "-I", "-c", py] : ["/usr/bin/false"]) }
+        let job = FileJob(label: ""); let there = far!
+        Thread.detachNewThread {
+            while !((try? FileManager.default.contentsOfDirectory(atPath: there.path)) ?? []).contains(where: { $0.hasPrefix(".strata-replaced-") }) { usleep(10_000) }
+            job.cancel(); sleep(1); SFTPPool.shared.current("h")?.close()
+        }
+        let o = FileOps.transfer([x], to: r(""), move: false, policy: .replace, job: job)
+        let hidden = names(far).first { $0.hasPrefix(".strata-replaced-") } ?? "?"
+        XCTAssertEqual(o.errors.count, 1); XCTAssertTrue(o.errors.first?.contains(hidden) == true, "\(o.errors)"); XCTAssertEqual(text(far, hidden), "old")
+    }
+    func testMergeInsideAReadOnlyFolder() {
+        put(near, "F/S/new", "new"); put(far, "F/S/old", "old"); chmod(far.path + "/F", 0o555); defer { chmod(far.path + "/F", 0o755) }
+        XCTAssertEqual(go([near.appendingPathComponent("F")], r(""), .merge).errors, []); XCTAssertEqual(names(far.appendingPathComponent("F/S")), ["new", "old"])
+    }
+
+    func testSameFolderWhereNewFoldersAreDenied() throws {
+        for n in ["x", "y"] { put(far, "S/" + n, n) }
+        try fm.createSymbolicLink(atPath: near.path + "/mount", withDestinationPath: far.path + "/S")
+        func acl(_ a: [String]) throws { let p = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: a + [far.path + "/S"]); p.waitUntilExit(); XCTAssertEqual(p.terminationStatus, 0) }
+        try acl(["+a", "\(NSUserName()) deny add_subdirectory"]); defer { try? acl(["-N"]) }
+        let alias = URL(fileURLWithPath: Remote.path("other", near.path + "/mount"))
+        for p in [ConflictPolicy.replace, .merge] { for d in [alias, near.appendingPathComponent("mount")] {
+            XCTAssertEqual(go([r("S/x"), r("S/y")], d, move: true, p).errors.count, 2); XCTAssertEqual(names(far.appendingPathComponent("S")), ["x", "y"])
+        } }
+    }
+
+    func testChosenKey() throws {
+        let good = put(near, "my key", "-----BEGIN OPENSSH PRIVATE KEY-----\nx"), pub = put(near, "k.pub", "ssh-ed25519 AAAA"), ppk = put(near, "k.ppk", "PuTTY-User-Key-File-3: x"), other = put(near, "n.txt", "hello")
+        XCTAssertNil(Remote.keyProblem(good.path)); for k in [pub, ppk, other, near.appendingPathComponent("gone")] { XCTAssertNotNil(Remote.keyProblem(k.path)) }
+        chmod(good.path, 0o644); XCTAssertTrue(Remote.keyIsOpen(good.path)); chmod(good.path, 0o600); XCTAssertFalse(Remote.keyIsOpen(good.path))
+        let a = try SFTP.ssh("me@box:22", key: good.path)
+        XCTAssertTrue(a.contains("-oIdentityFile=\"\(good.path)\"")); XCTAssertTrue(a.contains("-oIdentitiesOnly=yes")); XCTAssertEqual(a.suffix(4), ["-s", "--", "me@box", "sftp"])
+        XCTAssertFalse(try SFTP.ssh("me@box").contains { $0.contains("Identit") }); XCTAssertThrowsError(try SFTP.ssh("box", key: pub.path))
+    }
 }

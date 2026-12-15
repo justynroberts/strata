@@ -363,6 +363,7 @@ struct ConnectSheet: View {
     let w: WindowModel
     @State private var s = defaults.string(forKey: "server") ?? ""
     @State private var hosts: [String] = []
+    @State private var key: String?
     @State private var busy = false
     @State private var problem: String?
     private var url: URL? { URL(string: s).flatMap { ["smb", "afp", "nfs", "ftp", "http", "https", "vnc"].contains($0.scheme ?? "") && $0.host?.isEmpty == false ? $0 : nil } }
@@ -377,6 +378,22 @@ struct ConnectSheet: View {
                     Picker("", selection: Binding(get: { hosts.contains(s) ? s : "" }, set: { if !$0.isEmpty { s = $0 } })) { Text("Choose…").tag(""); ForEach(hosts, id: \.self) { Text($0).tag($0) } }.labelsHidden().fixedSize().disabled(busy)
                 }
             }
+            if url == nil {
+                HStack(spacing: 8) {
+                    Text("Key").foregroundStyle(Theme.text2)
+                    Text(key.map(Fmt.path) ?? "Automatic").lineLimit(1).truncationMode(.middle).help(key ?? "The keys in ~/.ssh, and any your ssh settings name")
+                    Spacer()
+                    if key != nil { Button("Use Automatic") { key = nil; problem = nil }.buttonStyle(.plain).foregroundStyle(Theme.text2) }
+                    Button("Choose Key…", action: choose).buttonStyle(SolidButton())
+                }.disabled(busy)
+                if let k = key, Remote.keyIsOpen(k) {
+                    HStack(spacing: 8) {
+                        Text("Other accounts on this Mac can read this key, so ssh will refuse it.").foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Make It Private") { if chmod(k, 0o600) != 0 { problem = "The key’s permissions can’t be changed." }; key = nil; key = k }.buttonStyle(SolidButton())
+                    }
+                }
+            }
             if let p = problem { Label(p, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.warn).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small); Text("Connecting…").foregroundStyle(Theme.text2) }
@@ -385,15 +402,20 @@ struct ConnectSheet: View {
                 Button("Connect", action: go).buttonStyle(SolidButton(primary: true)).keyboardShortcut(.defaultAction).disabled(busy || (url == nil && place == nil))
             }
         }.padding(20).frame(width: 460)
+        .onChange(of: place?.host, initial: true) { _, h in if let h, let k = AppState.shared.serverKeys[h] { key = k } }
         .task { hosts = await Task.detached { Remote.sshHosts((try? String(contentsOfFile: NSHomeDirectory() + "/.ssh/config", encoding: .utf8)) ?? "") }.value }
     }
     private func go() {
         guard !busy else { return }
         if let u = url { defaults.set(s, forKey: "server"); NSWorkspace.shared.open(u); w.sheet = nil; return }
         guard let p = place else { return }
+        if let k = key, let x = Remote.keyProblem(k) { problem = x; return }
         busy = true; problem = nil
-        let typed = s
+        let typed = s, before = AppState.shared.serverKeys[p.host], chosen = key
+        AppState.shared.serverKeys[p.host] = chosen
         Task {
+            // Already connected another way: start again, so the key is really tried. Not under a running copy.
+            if before != chosen, AppState.shared.idle { await onOwnThread { SFTPPool.shared.close(p.host) } }
             let r = await onOwnThread { Result { try SFTPPool.shared.get(p.host).home } }
             busy = false
             switch r {
@@ -404,9 +426,17 @@ struct ConnectSheet: View {
                 let path = Remote.path(p.host, p.path.isEmpty ? home : p.path)
                 if !AppState.shared.servers.contains(where: { Remote.place($0)?.host == p.host }) { AppState.shared.servers.append(path) }
                 w.sheet = nil; w.tab.go(.folder(path)); w.focusPane()
-            case let .failure(e): problem = e.localizedDescription
+            case let .failure(e): problem = e.localizedDescription; AppState.shared.serverKeys[p.host] = before
             }
         }
+    }
+    private func choose() {
+        let o = NSOpenPanel(), ssh = NSHomeDirectory() + "/.ssh"
+        o.message = "Choose the private key for this server"; o.prompt = "Choose"; o.showsHiddenFiles = true; o.allowsMultipleSelection = false
+        if FileManager.default.fileExists(atPath: ssh) { o.directoryURL = URL(fileURLWithPath: ssh) }
+        guard o.runModal() == .OK, let p = o.url?.path else { return }
+        problem = Remote.keyProblem(p)
+        if problem == nil { key = p }
     }
 }
 

@@ -183,14 +183,17 @@ final class BrowserTab: Identifiable {
 
     @ObservationIgnored private var fetching: String?
     @ObservationIgnored private var again = false
+    @ObservationIgnored private var ticket = 0
     /// One request at a time for each folder, or every refresh would add another one waiting on a slow server.
     private func loadRemote(_ p: String, _ hidden: Bool) {
         watcher = nil
         if fetching == p { again = true; return }
-        fetching = p; again = false
+        fetching = p; again = false; ticket += 1
+        let mine = ticket
         Task {
             let r = await onOwnThread { Result { try DirectoryLoader.load(URL(fileURLWithPath: p), showHidden: hidden) } }
-            guard fetching == p else { return }
+            // By number, not by path: an older answer for this same folder may still be on its way.
+            guard ticket == mine else { return }
             fetching = nil
             guard path == p else { return }
             apply(r, [:])

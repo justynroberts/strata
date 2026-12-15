@@ -9,7 +9,7 @@ A two-pane file manager for the Mac, built to be used instead of Finder.
 - ⌘K jumps to any folder or runs any command
 - Search by name or content, with filters such as `kind:image size:>10mb date:<7d`
 - Save a search to the sidebar and run it again with a click
-- Folders on servers over SFTP, in either pane, with the same keys. Uses your ssh keys and `~/.ssh/config`
+- Folders on servers over SFTP, in either pane, with the same keys. Uses your ssh keys and `~/.ssh/config`, or a key you choose, and can keep passwords in your Keychain
 - Shows which iCloud files are on this Mac, and downloads them or frees the space
 - Favourites, tags, recents, git status
 - Opens your terminal in the current folder (Ghostty, iTerm, Warp, kitty, WezTerm, Alacritty, Terminal)

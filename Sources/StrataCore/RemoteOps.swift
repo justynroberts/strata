@@ -10,7 +10,10 @@ enum RemoteOps {
         let url: URL, server: SFTP?, path: String
         init(_ u: URL) throws {
             url = u
-            if let p = Remote.place(u.path) { server = try SFTPPool.shared.get(p.host); path = p.path } else { server = nil; path = u.path }
+            if let p = Remote.place(u.path) {
+                do { server = try SFTPPool.shared.get(p.host) } catch { throw NoConnection(errorDescription: SFTP.explain(error).localizedDescription) }
+                path = p.path
+            } else { server = nil; path = u.path }
         }
         private init(_ u: URL, _ s: SFTP?, _ p: String) { url = u; server = s; path = p }
         /// A path as seen from the machine `e` is on.
@@ -69,7 +72,7 @@ enum RemoteOps {
     /// Cancel can't interrupt a server that has gone quiet, so hang up on it.
     private static func cancellable<T>(_ job: FileJob, _ hosts: Set<String>, _ work: () throws -> T) rethrows -> T {
         let t = DispatchSource.makeTimerSource(queue: .global()); t.schedule(deadline: .now() + 1, repeating: 1)
-        t.setEventHandler { if job.isCancelled { for h in hosts { if let c = SFTPPool.shared.current(h), c.silentFor > 5 { c.close() } } } }
+        t.setEventHandler { if job.isCancelled { for h in hosts { if let c = SFTPPool.shared.current(h), c.silentFor > 20 { c.close() } } } }
         t.resume(); defer { t.cancel() }
         return try work()
     }
@@ -93,8 +96,9 @@ enum RemoteOps {
                 guard ok else { throw FileOpError("“\(dest.lastPathComponent)” is not a folder.") }
             } catch { r.errors.append(SFTP.explain(error).localizedDescription); return r }
 
-            for u in sources {
+            for (i, u) in sources.enumerated() {
                 guard job.checkpoint() else { break }
+                let had = r.produced.count, wrong = r.errors.count
                 job.update { $0.current = u.lastPathComponent }
                 do {
                     let src = try End(u)
@@ -102,16 +106,23 @@ enum RemoteOps {
                     try refuseSamePlace(src, into, run)
                     if into.server == nil { try fetch(src, a, into: into, move: move, policy: policy, job: job, &r, run) }
                     else { try send(src, a, into: into, move: move, policy: policy, job: job, &r, run) }
+                    if r.produced.count > had, r.errors.count == wrong { r.finished.append(u) }
                 } catch is CancellationError { break }
                 catch {
-                    if job.isCancelled { break }
+                    // Stopping on purpose needs no explanation, but anything left in an odd state does.
+                    if job.isCancelled, !(error is LeftBehind) { break }
                     r.errors.append("\(u.lastPathComponent): \(SFTP.explain(error).localizedDescription)")
-                    if into.server?.isAlive == false { break }
+                    if job.isCancelled { break }
+                    if into.server?.isAlive == false || error is NoConnection { r.errors += untried(sources.count - i - 1); break }
                 }
             }
             return r
         }
     }
+
+    /// Something is not where it was or is still where it should not be. Said even after a cancel.
+    private struct LeftBehind: LocalizedError { let errorDescription: String?; init(_ s: String) { errorDescription = s } }
+    private static func untried(_ n: Int) -> [String] { n > 0 ? ["\(n) more \(n == 1 ? "was" : "were") not tried."] : [] }
 
     /// One folder can be reached two ways: a server by two names, a shared disk, or this Mac through its own ssh. Moving a
     /// file onto itself would then delete it. Paths can't tell, so leave a mark in one and look for it in the other.
@@ -122,11 +133,27 @@ enum RemoteOps {
     }
     private static func refuseSame(_ a: End, _ b: End, _ run: Run) throws {
         // Plainly one folder: the ordinary rules for duplicating cover it.
-        if a.url.path == b.url.path || !run.checked.insert(a.url.path + "\n" + a.path + "\n" + b.url.path).inserted { return }
+        let pair = a.url.path + "\n" + a.path + "\n" + b.url.path
+        if a.url.path == b.url.path || run.checked.contains(pair) { return }
         let name = ".strata-partial-\(UUID().uuidString)", mark = b.child(name)
-        if let s = b.server { try s.makeDirectory(mark.path) } else { try FileManager.default.createDirectory(atPath: mark.path, withIntermediateDirectories: false) }
-        defer { if let s = b.server { try? s.removeDirectory(mark.path) } else { rmdir(mark.path) } }
+        func denied(_ e: Error) -> Bool { (e as? SFTP.Status)?.code == 3 || [.EACCES, .EPERM].contains((e as? POSIXError)?.code) }
+        var file = false
+        do { if let s = b.server { try s.makeDirectory(mark.path) } else if mkdir(mark.path, 0o700) != 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) } }
+        catch where denied(error) {
+            // Some systems allow new files but not new folders. Only where neither may be added is there nothing to protect.
+            do {
+                if let s = b.server { _ = try s.write(mark.path, mode: 0o600) { nil } }
+                else { let fd = open(mark.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600); if fd < 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) }; close(fd) }
+                file = true
+            } catch where denied(error) { return }
+        }
+        defer {
+            if let s = b.server { if file { try? s.removeFile(mark.path) } else { try? s.removeDirectory(mark.path) } }
+            else if file { unlink(mark.path) } else { rmdir(mark.path) }
+        }
         if try a.child(name).attrs() != nil { throw FileOpError("That is the same folder, reached another way.") }
+        // Only now: a refusal has to be repeated for every file from that folder.
+        run.checked.insert(pair)
     }
 
     /// Server to Mac. Everything arrives in a hidden folder first, then FileOps puts it in place under its own rules.
@@ -229,17 +256,17 @@ enum RemoteOps {
         catch {
             // The connection may have gone at any point in this, so look at what is really there before deciding.
             let why = SFTP.explain(error).localizedDescription
-            guard let o = old.live, let h = aside.live else { throw FileOpError("\(why) The old “\(old.url.lastPathComponent)” may have been moved aside. \(hidden)") }
+            guard let o = old.live, let h = aside.live else { throw LeftBehind("\(why) The old “\(old.url.lastPathComponent)” may have been moved aside. \(hidden)") }
             do {
                 if try h.attrs() != nil {
                     if try o.attrs() != nil { throw FileOpError("The new one is in place.") }
                     try h.server!.rename(h.path, o.path)
                 }
-            } catch let e { throw FileOpError("\(why) The old “\(old.url.lastPathComponent)” was moved aside. \(hidden) \(SFTP.explain(e).localizedDescription)") }
+            } catch let e { throw LeftBehind("\(why) The old “\(old.url.lastPathComponent)” was moved aside. \(hidden) \(SFTP.explain(e).localizedDescription)") }
             throw error
         }
         do { if let a = try aside.attrs() { try remove(aside, a) } }
-        catch { throw FileOpError("Replaced, but the old one couldn’t be deleted. \(hidden)") }
+        catch { throw LeftBehind("Replaced, but the old one couldn’t be deleted. \(hidden)") }
     }
     private static func free(_ dir: End, _ name: String, copy: Bool = false) throws -> End {
         let taken = Set(try dir.names().map { key($0.0) }), (base, ext) = FileOps.split(name), tail = ext.isEmpty ? "" : "." + ext
@@ -255,10 +282,10 @@ enum RemoteOps {
         if src.server == nil {
             // The Trash, not oblivion: the only other copy is on somebody else's disk.
             let t = FileOps.trash([src.url]); r.record.steps += t.record.steps
-            if let e = t.errors.first { throw FileOpError("Copied, but the original could not be removed. \(e)") }
+            if let e = t.errors.first { throw LeftBehind("Copied, but the original could not be removed. \(e)") }
             return
         }
-        do { try removeCopied(src, c) } catch { throw FileOpError("Copied, but not all of the original was removed. \(SFTP.explain(error).localizedDescription)") }
+        do { try removeCopied(src, c) } catch { throw LeftBehind("Copied, but not all of the original was removed. \(SFTP.explain(error).localizedDescription)") }
     }
     /// Only what was copied, and only if it is still what was copied.
     private static func removeCopied(_ e: End, _ c: Copied) throws {
@@ -368,7 +395,11 @@ enum RemoteOps {
                     setxattr(to.path, "com.apple.quarantine", q, q.utf8.count, 0, XATTR_NOFOLLOW); lchmod(to.path, 0o400)
                     r.produced.append(to)
                 } catch is CancellationError { break }
-                catch { r.errors.append("\(u.lastPathComponent): \(SFTP.explain(error).localizedDescription)") }
+                catch {
+                    if job.isCancelled { break }
+                    r.errors.append("\(u.lastPathComponent): \(SFTP.explain(error).localizedDescription)")
+                    if error is NoConnection { r.errors += untried(urls.count - i - 1); break }
+                }
             }
             return r
         }
@@ -377,10 +408,15 @@ enum RemoteOps {
     // MARK: Single steps
 
     static func delete(_ urls: [URL]) -> [String] {
-        urls.compactMap { u in
-            do { let e = try End(u); guard let a = try e.attrs() else { throw FileOpError("It is no longer there.") }; try remove(e, a); return nil }
-            catch { return "\(u.lastPathComponent): \(SFTP.explain(error).localizedDescription)" }
+        var out: [String] = []
+        for (i, u) in urls.enumerated() {
+            do { let e = try End(u); guard let a = try e.attrs() else { throw FileOpError("It is no longer there.") }; try remove(e, a) }
+            catch {
+                out.append("\(u.lastPathComponent): \(SFTP.explain(error).localizedDescription)")
+                if error is NoConnection { return out + untried(urls.count - i - 1) }
+            }
         }
+        return out
     }
     /// `parents` is for undo, which may be putting something back into a folder that a merge removed.
     static func rename(_ from: URL, _ to: URL, parents: Bool = false) throws {

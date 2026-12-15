@@ -44,7 +44,9 @@ final class AppState {
 
     var favourites: [Favourite] { didSet { save(favourites, "favourites") } }
     var searches: [SavedSearch] { didSet { save(searches, "searches") } }
-    /// Folders on servers, as Remote paths. No passwords: ssh looks after those.
+    /// Key files chosen for servers, by host. Only the path is kept.
+    var serverKeys: [String: String] { didSet { defaults.set(serverKeys, forKey: "serverKeys"); SFTPPool.shared.use(keys: serverKeys) } }
+    /// Folders on servers, as Remote paths. Passwords are in ServerSecrets.
     var servers: [String] { didSet { defaults.set(servers, forKey: "servers") } }
     var volumes: [Volume] = []
     var tray: [URL] = []
@@ -83,6 +85,8 @@ final class AppState {
         func read<T: Decodable>(_ k: String, _: T.Type) -> T? { defaults.data(forKey: k).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
         visits = read("visits", [String: [Double]].self) ?? [:]
         searches = read("searches", [SavedSearch].self) ?? []
+        let keys = defaults.dictionary(forKey: "serverKeys") as? [String: String] ?? [:]
+        serverKeys = keys; SFTPPool.shared.use(keys: keys)
         servers = (defaults.stringArray(forKey: "servers") ?? []).filter(Remote.isRemote)
         let h = NSHomeDirectory()
         favourites = read("favourites", [Favourite].self) ?? [h, h + "/Desktop", h + "/Documents", h + "/Downloads", "/Applications"]

@@ -38,6 +38,18 @@ public enum Remote {
         if bits.count == 2 { guard let p = Int(bits[1]), (1...65535).contains(p) else { return nil }; return (String(bits[0]), p) }
         return (String(bits[0]), nil)
     }
+    /// What is wrong with a file chosen as a key, or nil. Only the start is read, and the key is never copied.
+    public static func keyProblem(_ path: String) -> String? {
+        guard let h = FileHandle(forReadingAtPath: path), let d = try? h.read(upToCount: 64) else { return "The key “\((path as NSString).lastPathComponent)” can’t be read. Choose it again." }
+        let s = String(decoding: d, as: UTF8.self)
+        if path.contains("%") || path.contains("${") || path.contains("\"") { return "ssh can’t use a key with %, ${ or a quote mark in its path." }
+        if s.hasPrefix("PuTTY-User-Key-File") { return "That is a PuTTY key. Export it from PuTTYgen as an OpenSSH key first." }
+        if s.hasPrefix("ssh-") || s.hasPrefix("ecdsa-") || s.hasPrefix("sk-") { return "That is the public half. Choose the file without .pub." }
+        return s.hasPrefix("-----BEGIN") && s.contains("PRIVATE KEY") ? nil : "That isn’t a private key."
+    }
+    /// ssh refuses a key that other people on the Mac could read. Keys that were downloaded usually are.
+    public static func keyIsOpen(_ path: String) -> Bool { var st = Darwin.stat(); return lstat((path as NSString).resolvingSymlinksInPath, &st) == 0 && st.st_mode & 0o077 != 0 }
+
     /// Names offered when connecting. Patterns are rules, not places.
     public static func sshHosts(_ config: String) -> [String] {
         var out: [String] = []
@@ -63,7 +75,7 @@ public final class SFTP: @unchecked Sendable {
     public struct Entry: Sendable { public var name: String, attrs: Attrs }
     struct Status: Error { var code: UInt32, text: String }
 
-    private final class Waiter { let sem = DispatchSemaphore(value: 0); var type: UInt8 = 0; var data = Data() }
+    private final class Waiter { let sem = DispatchSemaphore(value: 0); var type: UInt8 = 0; var data = Data(); var slow = false }
     private let process = Process(), toServer = Pipe(), fromServer = Pipe(), errors = Pipe()
     private let lock = NSLock(), writing = NSLock()
     private var waiting: [UInt32: Waiter] = [:], next: UInt32 = 1, dead = false, said = Data(), garbled = false, stalled = false
@@ -71,23 +83,34 @@ public final class SFTP: @unchecked Sendable {
     /// Names exactly as the server spells them. macOS rewrites accented letters in paths, and Linux would then not know the file.
     private var spelled: [String: Data?] = [:]
     public private(set) var home = "/"
+    private var notes: URL?
 
-    static func ssh(_ host: String) throws -> [String] {
+    static func ssh(_ host: String, key: String? = nil) throws -> [String] {
         guard let t = Remote.target(host) else { throw FileOpError("“\(host)” isn’t a server address.") }
+        if let k = key, let p = Remote.keyProblem(k) { throw FileOpError(p) }
         var extra: [String] = []
         #if DEBUG
         // The UI check brings its own keys and known hosts, to stay out of ~/.ssh.
         if let f = ProcessInfo.processInfo.environment["STRATA_SSH_CONFIG"] { extra = ["-F", f] }
         #endif
-        return ["/usr/bin/ssh"] + extra + ["-e", "none", "-oConnectTimeout=20", "-oServerAliveInterval=15", "-oServerAliveCountMax=3", "-oRequestTTY=no", "-oRemoteCommand=none",
-                "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no"] + (t.port.map { ["-p", "\($0)"] } ?? []) + ["-s", "--", t.name, "sftp"]
+        var a = ["/usr/bin/ssh"] + extra
+        a += ["-e", "none", "-oConnectTimeout=20", "-oServerAliveInterval=15", "-oServerAliveCountMax=3", "-oRequestTTY=no", "-oRemoteCommand=none",
+              "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no"]
+        if let p = t.port { a += ["-p", "\(p)"] }
+        // Only the chosen key: servers hang up after a few wrong ones.
+        if let k = key { a += ["-oIdentityFile=\"\(k)\"", "-oIdentitiesOnly=yes"] }
+        return a + ["-s", "--", t.name, "sftp"]
     }
 
     /// `askpass` is a program ssh runs to ask for a password or about an unknown server.
-    public convenience init(host: String, askpass: String?) throws {
+    public convenience init(host: String, key: String? = nil, askpass: String?) throws {
         var env = ProcessInfo.processInfo.environment
         if let a = askpass { env["SSH_ASKPASS"] = a; env["SSH_ASKPASS_REQUIRE"] = "force"; env["STRATA_ASKPASS"] = host }
-        try self.init(command: Self.ssh(host), environment: env)
+        // Where the dialog notes what it has answered, so a remembered password that is wrong isn't tried twice.
+        let notes = FileManager.default.temporaryDirectory.appendingPathComponent("strata-ask-\(UUID().uuidString)")
+        env["STRATA_ASKPASS_NOTES"] = notes.path
+        try self.init(command: Self.ssh(host, key: key), environment: env)
+        self.notes = notes
     }
     init(command: [String], environment: [String: String]? = nil) throws {
         process.executableURL = URL(fileURLWithPath: command[0]); process.arguments = Array(command.dropFirst())
@@ -122,11 +145,12 @@ public final class SFTP: @unchecked Sendable {
     nonisolated(unsafe) static var patience = 45.0
     var silentFor: Double { lock.withLock { waiting.isEmpty ? 0 : Double(DispatchTime.now().uptimeNanoseconds - heard) / 1e9 } }
     private func look() {
-        guard silentFor > lock.withLock({ patience }) else { return }
+        // Storage in the cloud may do its real work when a file is closed or renamed, and say nothing until it is done.
+        guard silentFor > lock.withLock({ waiting.values.contains(where: \.slow) ? max(patience, 600) : patience }) else { return }
         lock.withLock { stalled = true }; close()
     }
     public var isAlive: Bool { lock.withLock { !dead } }
-    public func close() { watchdog?.cancel(); drop(); if process.isRunning { process.terminate() } }
+    public func close() { watchdog?.cancel(); drop(); if let n = notes { unlink(n.path) }; if process.isRunning { process.terminate() } }
 
     // MARK: Packets
 
@@ -208,8 +232,8 @@ public final class SFTP: @unchecked Sendable {
             }
         }
     }
-    private func ask(_ type: UInt8, _ body: (Packet) -> Packet) throws -> Waiter {
-        let w = Waiter()
+    private func ask(_ type: UInt8, slow: Bool = false, _ body: (Packet) -> Packet) throws -> Waiter {
+        let w = Waiter(); w.slow = slow || type == 18
         let id: UInt32 = try lock.withLock {
             if dead { throw FileOpError("The connection to the server was lost.") }
             let i = next; next = next == .max ? 1 : next + 1
@@ -354,10 +378,13 @@ public final class SFTP: @unchecked Sendable {
         }
         for w in flight { _ = try answer(w) }
         open = false
-        _ = try answer(ask(4) { $0.str(handle) })
+        _ = try answer(ask(4, slow: true) { $0.str(handle) })
         return Int64(at)
     }
 }
+
+/// There is no way to reach the server, so there is no point in trying the next file.
+struct NoConnection: LocalizedError { var errorDescription: String? }
 
 /// Connections by server, made when first needed and shared after that.
 public final class SFTPPool: @unchecked Sendable {
@@ -367,6 +394,9 @@ public final class SFTPPool: @unchecked Sendable {
     private var slots: [String: Slot] = [:]
     /// Set once at launch.
     public var askpass: String?
+    private var keys: [String: String] = [:]
+    /// Key files chosen for particular servers. The others use whatever ssh would.
+    public func use(keys k: [String: String]) { lock.withLock { keys = k } }
     var open: ((String) throws -> SFTP)?
 
     /// Blocks, perhaps while someone types a password. Never call from the main thread.
@@ -384,7 +414,7 @@ public final class SFTPPool: @unchecked Sendable {
         s.connecting = true; s.c = nil; s.failure = nil
         s.cond.unlock()
         do {
-            let c = try open?(host) ?? SFTP(host: host, askpass: askpass)
+            let c = try open?(host) ?? SFTP(host: host, key: lock.withLock { keys[host] }, askpass: askpass)
             let gone = s.cond.withLock { s.c = c; return s.closed }
             if gone { c.close() }
             try c.connect()

@@ -170,7 +170,8 @@ struct Sidebar: View {
                                 Button("Open in New Tab") { w.pane.open(.folder(s)) }
                                 Button("Disconnect") { disconnect(s) }
                                 Divider()
-                                Button("Remove Server") { disconnect(s); app.servers.removeAll { $0 == s } }
+                                Button("Forget Saved Key and Password") { forget(s); w.say("Forgot how to sign in to \(Remote.place(s)?.host ?? "it")") }
+                                Button("Remove Server") { disconnect(s); forget(s); app.servers.removeAll { $0 == s } }
                             }
                     }
                     heading("This Mac")
@@ -199,6 +200,11 @@ struct Sidebar: View {
         let p = NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs"
         return FileManager.default.fileExists(atPath: p) ? p : nil
     }()
+    /// The key file itself stays where it is.
+    private func forget(_ s: String) {
+        guard let h = Remote.place(s)?.host else { return }
+        app.serverKeys[h] = nil; ServerSecrets.forget(h)
+    }
     /// Anything still copying would be cut off, so that has to finish or be stopped first.
     private func disconnect(_ s: String) {
         guard let h = Remote.place(s)?.host else { return }
@@ -750,7 +756,7 @@ struct TrayBar: View {
         let gone = app.tray.filter { !Remote.isRemote($0) && !FileOps.exists($0) }
         if !gone.isEmpty { app.tray.removeAll { u in gone.contains(u) }; w.say("\(Fmt.count(gone.count, "item")) had already moved and left the tray") }
         Actions.transfer(app.tray, to: d, move: move, w) { r in
-            app.tray.removeAll { !move || (Remote.isRemote($0) ? r.errors.isEmpty && !r.produced.isEmpty : !FileOps.exists($0)) }
+            app.tray.removeAll { !move || (Remote.isRemote($0) ? r.finished.contains($0) : !FileOps.exists($0)) }
         }
     }
 }

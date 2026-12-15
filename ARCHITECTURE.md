@@ -63,6 +63,6 @@ An update is installed only if it has this app's identifier, the same signing te
 
 ## SFTP
 
-`SFTP.swift` speaks protocol version 3 over `/usr/bin/ssh -s host sftp`. Doing it through the Mac's ssh means keys, agents, jump hosts and known hosts work without any code here. When ssh needs a password it runs Strata itself as `SSH_ASKPASS` (`main.swift` checks `STRATA_ASKPASS` before anything else); nothing is stored.
+`SFTP.swift` speaks protocol version 3 over `/usr/bin/ssh -s host sftp`. Doing it through the Mac's ssh means keys, agents, jump hosts and known hosts work without any code here. When ssh needs a password it runs Strata itself as `SSH_ASKPASS` (`main.swift` checks `STRATA_ASKPASS` before anything else). Answers the person asks to keep go in the Keychain (`ServerSecrets`), filed under the server and ssh's exact question; being asked the same thing twice in one connection means the kept answer was wrong, so it is dropped. For a chosen key only the path is kept.
 
 macOS decomposes accented letters in URL paths and Linux servers compare bytes, so a connection remembers each name exactly as the server spelled it (`spelled`). Uploads go to a hidden name and are renamed into place. Downloads land in a `.strata-partial-` folder and then go through the ordinary local transfer, which gives them the same conflict rules and undo.

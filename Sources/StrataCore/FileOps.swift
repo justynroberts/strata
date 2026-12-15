@@ -30,6 +30,8 @@ public struct OpResult: Sendable {
     public var errors: [String] = []
     /// Where things ended up, for selecting afterwards.
     public var produced: [URL] = []
+    /// Sources on a server that were dealt with. Local ones can simply be looked for.
+    public var finished: [URL] = []
     /// From undo: the steps that could not be reversed this time, oldest first.
     public var failed: [UndoRecord.Step] = []
     public init(record: UndoRecord, errors: [String] = [], produced: [URL] = []) {
@@ -172,7 +174,7 @@ public enum FileOps {
         // The tray can hold both kinds.
         var r = transferHere(sources.filter { !Remote.isRemote($0) }, to: dest, move: move, policy: policy, job: job)
         let more = RemoteOps.transfer(far, to: dest, move: move, policy: policy, job: job, placed: Set(r.produced.map(\.path)))
-        r.record.steps += more.record.steps; r.errors += more.errors; r.produced += more.produced
+        r.record.steps += more.record.steps; r.errors += more.errors; r.produced += more.produced; r.finished = more.finished
         return r
     }
     /// Downloads to open and read. See RemoteOps.
@@ -416,12 +418,15 @@ public enum FileOps {
 
     /// Reverses a record, newest step first. What could be reversed is returned as the redo.
     public static func undo(_ record: UndoRecord) -> OpResult {
-        var r = OpResult(record: UndoRecord(label: record.label))
+        var r = OpResult(record: UndoRecord(label: record.label)), offline: [String: Error] = [:]
         for step in record.steps.reversed() {
             do {
                 switch step {
                 case let .moved(from, to) where Remote.isRemote(to):
-                    try RemoteOps.rename(to, from, parents: true)
+                    // One failed sign-in is enough; don't ask again for every file.
+                    let host = Remote.place(to.path)!.host
+                    if let e = offline[host] { throw e }
+                    do { try RemoteOps.rename(to, from, parents: true) } catch let e as NoConnection { offline[host] = e; throw e }
                     r.record.steps.append(.moved(from: to, to: from)); r.produced.append(from)
                 case let .moved(from, to):
                     guard exists(to) else { throw FileOpError("“\(to.lastPathComponent)” has moved since.") }
@@ -439,7 +444,7 @@ public enum FileOps {
                     r.record.steps.append(.created(original)); r.produced.append(original)
                 }
             } catch {
-                r.errors.append(error.localizedDescription)
+                if !(error is NoConnection) || r.errors.last != error.localizedDescription { r.errors.append(error.localizedDescription) }
                 // Half way through undoing a batch rename the file has a hidden name. Give it a visible one again.
                 if case let .moved(_, hidden) = step, hidden.lastPathComponent.hasPrefix(".strata-rename-"),
                    let k = r.record.steps.lastIndex(where: { if case let .moved(_, t) = $0 { return t == hidden }; return false }),

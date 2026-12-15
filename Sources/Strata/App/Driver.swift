@@ -97,6 +97,7 @@ enum Driver {
         case "off": if let c = Cmd(rawValue: arg) { expect(!c.enabled(w), line, "enabled") }
         case "keepsearch": AppState.shared.searches.append(SavedSearch(name: arg, query: t.query, scope: t.scope.rawValue, folder: t.path!))
         case "runsearch": if let s = AppState.shared.searches.first(where: { $0.name == arg }) { t.run(s) } else { expect(false, line, "not saved") }
+        case "serverkey": let x = arg.split(separator: " ", maxSplits: 1).map(String.init); AppState.shared.serverKeys[x[0]] = x[1]
         case "server": AppState.shared.servers = [arg]
         case "recents": t.go(.recents)
         case "tagged": t.go(.tag(arg))
