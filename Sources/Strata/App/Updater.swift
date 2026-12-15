@@ -71,9 +71,18 @@ final class Updater {
         switch (r as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: return Release(github: d)
         case 404: return nil // Nothing published yet.
-        case 403, 429: throw Problem("GitHub is limiting requests. Try again in an hour.")
+        case 403, 429: return try await latestFromPage(repo)
         case let c: throw Problem("GitHub answered with error \(c).")
         }
+    }
+
+    /// The way round GitHub's hourly limit, which other apps on the same connection can use up.
+    nonisolated private static func latestFromPage(_ repo: String) async throws -> Release? {
+        var q = URLRequest(url: URL(string: "https://github.com/\(repo)/releases/latest")!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        q.httpMethod = "HEAD"
+        let (_, r) = try await URLSession.shared.data(for: q)
+        guard let h = r as? HTTPURLResponse, h.statusCode == 200, let u = h.url, let found = Release(page: u, repo: repo) else { throw Problem("GitHub is limiting requests. Try again in an hour.") }
+        return found
     }
 
     nonisolated private static func install(_ r: Release) async throws -> URL {

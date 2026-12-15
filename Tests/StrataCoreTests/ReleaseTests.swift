@@ -18,4 +18,11 @@ final class ReleaseTests: XCTestCase {
         XCTAssertNil(Release(github: json("Strata.dmg", "http")))
         XCTAssertNil(Release(github: Data("{}".utf8)))
     }
+
+    func testReleaseFromThePageAddress() {
+        func at(_ u: String) -> Release? { Release(page: URL(string: u)!, repo: "me/app") }
+        let r = at("https://github.com/me/app/releases/tag/v0.2.0")
+        XCTAssertEqual(r?.version, "0.2.0"); XCTAssertEqual(r?.image.absoluteString, "https://github.com/me/app/releases/download/v0.2.0/Strata-0.2.0.dmg")
+        for bad in ["https://github.com/me/app/releases", "https://github.com/you/app/releases/tag/v0.2.0", "https://example.com/me/app/releases/tag/v0.2.0", "http://github.com/me/app/releases/tag/v0.2.0", "https://github.com/me/app/releases/tag/v1/../x", "https://github.com/me/app/releases/tag/v"] { XCTAssertNil(at(bad), bad) }
+    }
 }
