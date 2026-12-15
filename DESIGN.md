@@ -14,4 +14,4 @@
 
 **House identity.** "Made by FintonLabs" sits at the right end of the key bar on every screen (an icon alone when space is short). It opens a small panel with the version and a link, and closes with Escape or its button.
 
-**How it differs from its neighbours.** Ostler is teal, Klaxon is amber with glass, Klaxon mobile is ember. This is lilac on neutral black, with colour carried by the files rather than the interface.
+**How it differs from its neighbours.** Earlier FintonLabs Mac apps used teal, amber or ember as the interface colour. This is lilac on neutral black, with colour carried by the files rather than the interface.
