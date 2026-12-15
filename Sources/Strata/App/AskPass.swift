@@ -52,7 +52,7 @@ enum AskPass {
         }
         #endif
         guard a.runModal() == .alertFirstButtonReturn else { exit(1) }
-        if trust || yes { print(trust ? "yes" : ""); exit(0) }
+        if trust || yes { c.said("", keep: false); print(trust ? "yes" : ""); exit(0) }
         c.said(field.stringValue, keep: keepable && keep.state == .on)
         print(field.stringValue); exit(0)
     }

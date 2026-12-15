@@ -116,27 +116,35 @@ public final class SFTP: @unchecked Sendable {
         try self.init(command: command, environment: env, questions: q)
     }
     /// Asks ssh what it would do for this server.
-    static func settings(_ command: [String]) -> Questions.Settings {
+    static func settings(_ command: [String], depth: Int = 0) -> Questions.Settings {
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: command[0]); p.arguments = Array(command.dropFirst().dropLast(4)) + ["-G", "--", command[command.count - 2]]
         p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return settings(text: "") }
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
-        return settings(text: p.terminationStatus == 0 ? text : "")
+        var s = settings(text: p.terminationStatus == 0 ? text : "")
+        // Each server on the way has settings of its own, and they aren't in this answer.
+        for h in s.hops where s.runsNothing {
+            let t = h.hasPrefix("ssh://") ? String(h.dropFirst(6)) : h
+            guard depth < 4, let to = Remote.target(t) else { s.runsNothing = false; break }
+            s.runsNothing = settings(Array(command.dropLast(2)) + [to.name, "sftp"], depth: depth + 1).runsNothing
+        }
+        return s
     }
     static func settings(text: String) -> Questions.Settings {
-        var strict = false, known = false, quiet = !text.isEmpty
+        var strict = false, known = false, quiet = !text.isEmpty, hops: [String] = []
         for l in text.split(whereSeparator: \.isNewline) {
             let w = l.split(separator: " ").map(String.init); guard w.count > 1 else { continue }
             switch w[0] {
             // Some people switch this off for local addresses. Then anything at that address could be the server.
             case "stricthostkeychecking": strict = !["no", "off", "false"].contains(w[1])
             case "userknownhostsfile": known = w[1] != "/dev/null" && w[1] != "none"
+            case "proxyjump": if w[1] != "none" { hops = w[1].split(separator: ",").map(String.init) }
             case "proxycommand", "knownhostscommand": if w[1] != "none" { quiet = false }
             default: break
             }
         }
-        return .init(checksServer: strict && known, runsNothing: quiet)
+        return .init(checksServer: strict && known, runsNothing: quiet, hops: hops)
     }
     /// The ways in that ssh says worked, from its own messages.
     static func methods(_ said: String) -> Set<String> {
@@ -153,6 +161,7 @@ public final class SFTP: @unchecked Sendable {
     }
     /// Blocks, perhaps while someone types a password. `close` from another thread ends the wait.
     func connect() throws {
+        questions?.cancelled = { [weak self] in self?.stop() }
         let hello = Waiter()
         try lock.withLock { if dead { throw FileOpError("Stopped connecting.") }; waiting[0] = hello; heard = DispatchTime.now().uptimeNanoseconds; try process.run() }
         questions?.launched(process.processIdentifier)
@@ -171,17 +180,21 @@ public final class SFTP: @unchecked Sendable {
             lock.withLock { patience = Self.patience }
             // Anything but a full path would change which server the address names.
             if case let h = try realpath("."), h.hasPrefix("/") { home = h }
-            finishQuestions(); questions?.close()
-        } catch { finishQuestions(); close(); throw error }
+            finishQuestions(true); questions?.close()
+        } catch { finishQuestions(false); let e = lock.withLock { stopped } ? FileOpError("Stopped connecting.") : error; close(); throw e }
     }
     deinit { close() }
-    private func finishQuestions() {
+    private func finishQuestions(_ connected: Bool) {
         guard let q = questions, q.hasAnswered else { return }
         // ssh says it on another pipe, which can be read a moment later than the first answer from the server.
-        var m = Set<String>()
-        for _ in 0..<50 { m = lock.withLock { Self.methods(String(decoding: said, as: UTF8.self)) }; if !m.isEmpty || !process.isRunning { break }; usleep(20_000) }
-        if m.isEmpty { m = lock.withLock { Self.methods(String(decoding: said, as: UTF8.self)) } }
-        q.finish(!m.isEmpty ? .signedIn(methods: m) : lock.withLock { stopped } ? .stopped : .refused)
+        func text() -> String { lock.withLock { String(decoding: said, as: UTF8.self) } }
+        func done() -> Bool { text().split(whereSeparator: \.isNewline).contains { $0.hasPrefix("Authenticated to ") } }
+        for _ in 0..<50 where !done() && process.isRunning { usleep(20_000) }
+        if !connected, !done() { usleep(100_000) }
+        let m = Self.methods(text())
+        // Getting as far as files is proof. Short of that, ssh's word is, unless it may be about a server on the way.
+        if connected || (done() && !q.hasHops) { q.finish(.signedIn(methods: m)) }
+        else { q.finish(lock.withLock { stopped } ? .stopped : .refused(methods: q.hasHops ? [] : m)) }
     }
     /// How long a server may say nothing while something is being waited for. Slow is fine; silent is not.
     nonisolated(unsafe) static var patience = 45.0

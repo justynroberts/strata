@@ -17,7 +17,9 @@ final class Questions: @unchecked Sendable {
     private let host: String, vault: Vault, dir: String, settings: @Sendable () -> Settings, genuine: @Sendable (audit_token_t, pid_t) -> Bool
     private let lock = NSLock()
     private var root: pid_t = 0, asked: [pid_t: Set<String>] = [:], used: Set<String> = [], fresh: [String: (secret: String, ours: Bool)] = [:], clients: Set<Int32> = []
-    private var source: DispatchSourceRead?
+    private var source: DispatchSourceRead?, jumps = false
+    /// The person closed a dialog without answering. ssh would send an empty password and ask again.
+    var cancelled: (@Sendable () -> Void)?
 
     /// What ssh's own settings for this server allow.
     struct Settings: Sendable, Equatable {
@@ -25,6 +27,8 @@ final class Questions: @unchecked Sendable {
         var checksServer: Bool
         /// The settings start no other program. One that ssh starts looks much like the helper ssh starts.
         var runsNothing: Bool
+        /// Other servers on the way, as ssh lists them.
+        var hops: [String] = []
     }
     /// `genuine` says whether a caller is this app's helper, started by ssh. Tests have stand-ins for both.
     init(host: String, vault: Vault, settings: @escaping @Sendable () -> Settings,
@@ -49,7 +53,10 @@ final class Questions: @unchecked Sendable {
     }
     func launched(_ pid: pid_t) { lock.withLock { root = pid } }
     var hasAnswered: Bool { lock.withLock { !used.isEmpty || !fresh.isEmpty } }
-    enum Outcome { case signedIn(methods: Set<String>), refused, stopped }
+    /// With other servers on the way, ssh's messages may be about one of those.
+    var hasHops: Bool { lock.withLock { jumps } }
+    enum Outcome { case signedIn(methods: Set<String>), refused(methods: Set<String>), stopped }
+    private static func ways(_ q: String) -> Set<String> { q.hasPrefix("Enter passphrase") ? ["publickey"] : ["password", "keyboard-interactive"] }
     /// Nothing is kept until it has worked, and what was kept and didn't work is dropped. Servers often hang up instead of
     /// asking twice, so a wrong one would otherwise be sent every time until the account locked.
     func finish(_ o: Outcome) {
@@ -58,10 +65,10 @@ final class Questions: @unchecked Sendable {
         case let .signedIn(methods):
             // A wrong password can be followed by some other way in, so keep only what was the way in.
             for (q, s) in f {
-                let way: Set<String> = q.hasPrefix("Enter passphrase") ? ["publickey"] : ["password", "keyboard-interactive"]
-                if !s.ours || !methods.isDisjoint(with: way) { vault.set(host, q, s.secret) }
+                if !s.ours || !methods.isDisjoint(with: Self.ways(q)) { vault.set(host, q, s.secret) }
             }
-        case .refused: for q in u { vault.set(host, q, nil) }
+        // A server may accept the key and then refuse the password. Only the password was wrong.
+        case let .refused(methods): for q in u where methods.isDisjoint(with: Self.ways(q)) { vault.set(host, q, nil) }
         case .stopped: break
         }
     }
@@ -81,6 +88,7 @@ final class Questions: @unchecked Sendable {
         let passphrase = question.hasPrefix("Enter passphrase for key ")
         // A passphrase stays on this Mac. A password is sent, so it must be our own server asking and ssh must know it is.
         let password = Self.asksForPassword(question) && ssh == mine, rules = passphrase || password ? settings() : Settings(checksServer: false, runsNothing: false)
+        if !rules.hops.isEmpty { lock.withLock { jumps = true } }
         let keepable = rules.runsNothing && (passphrase || (password && rules.checksServer))
         let again = lock.withLock { !asked[ssh, default: []].insert(question).inserted }
         if again {
@@ -91,7 +99,8 @@ final class Questions: @unchecked Sendable {
             Self.tell(c, ["answer", s]); return
         }
         Self.tell(c, ["dialog", again ? "again" : "", keepable ? "keep" : ""])
-        if let r = Self.hear(c), r.count == 2, r[0] == "keep", keepable, !r[1].isEmpty { lock.withLock { fresh[question] = (r[1], ssh == mine) } }
+        guard let r = Self.hear(c) else { cancelled?(); return }
+        if r.count == 2, r[0] == "keep", keepable, !r[1].isEmpty { lock.withLock { fresh[question] = (r[1], ssh == mine) } }
     }
 
     /// "me@host's password:" or a server's own "(me@host) Password:". Codes and new passwords are different every time.

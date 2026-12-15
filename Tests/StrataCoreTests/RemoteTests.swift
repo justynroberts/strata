@@ -382,7 +382,7 @@ final class RemoteTests: XCTestCase {
     final class Kept: @unchecked Sendable { var d: [String: String] = [:]; let l = NSLock(); var vault: Vault { Vault(get: { h, q in self.l.withLock { self.d[h + "|" + q] } }, set: { h, q, s in self.l.withLock { self.d[h + "|" + q] = s } }) } }
     /// Stands in for ssh: asks through a helper process, as ssh does, then signs in or hangs up.
     /// `type` is what the person types if a dialog appears. Each answer is checked against `right`.
-    func signIn(_ k: Kept, _ questions: [String], right: String, type: String, rules: Questions.Settings = .init(checksServer: true, runsNothing: true), way: String = "password", drop: Bool = false, log: URL) throws {
+    func signIn(_ k: Kept, _ questions: [String], right: String, type: String, rules: Questions.Settings = .init(checksServer: true, runsNothing: true), way: String = "password", drop: Bool = false, before: String = "", cancel: Bool = false, log: URL) throws {
         let helper = put(dir, "helper.py", """
         import socket,sys,base64 as b
         s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f=s.makefile('rw')
@@ -392,11 +392,12 @@ final class RemoteTests: XCTestCase {
         r=[b.b64decode(x).decode() for x in l.rstrip('\\n').split(' ')]
         open(sys.argv[4],'a').write(r[0]+(' '+' '.join(r[1:]) if r[0]=='dialog' else '')+'\\n')
         if r[0]=='answer': print(r[1])
+        elif sys.argv[3]=='CANCEL': sys.exit(1)
         else: f.write(e('keep',sys.argv[3])); f.flush(); print(sys.argv[3])
         """)
         let q = try Questions(host: "h", vault: k.vault, settings: { rules }, genuine: { _, _ in true })
-        let asks = questions.map { "a=$(exec /usr/bin/python3 -I '\(helper.path)' '\(q.path)' \"\($0)\" '\(type)' '\(log.path)') || exit 1" }.joined(separator: "\n")
-        try SFTP(command: ["/bin/sh", "-c", asks + "\n[ \"$a\" = '\(right)' ] || { echo denied >&2; exit 255; }\necho 'Authenticated to h ([::1]:22) using \"\(way)\".' >&2\n" + (drop ? "exit 1" : "exec /usr/libexec/sftp-server")], questions: q).connect()
+        let asks = questions.map { "a=$(exec /usr/bin/python3 -I '\(helper.path)' '\(q.path)' \"\($0)\" '\(type)' '\(log.path)') || \(cancel ? "sleep 20" : "exit 1")" }.joined(separator: "\n")
+        try SFTP(command: ["/bin/sh", "-c", (before.isEmpty ? "" : "echo '\(before)' >&2\n") + asks + "\n[ \"$a\" = '\(right)' ] || { echo denied >&2; exit 255; }\necho 'Authenticated to h ([::1]:22) using \"\(way)\".' >&2\n" + (drop ? "exit 1" : "exec /usr/libexec/sftp-server")], questions: q).connect()
     }
     func testPasswordsAreKeptOnlyWhenTheyWork() throws {
         let k = Kept(), log = dir.appendingPathComponent("log"), q = "me@h's password:"
@@ -452,11 +453,30 @@ final class RemoteTests: XCTestCase {
     }
     func testWhatTheSettingsAllow() {
         let ok = "user me\nstricthostkeychecking ask\nuserknownhostsfile /a/known_hosts /b\nproxyjump hop"
-        XCTAssertEqual(SFTP.settings(text: ok), .init(checksServer: true, runsNothing: true))
+        XCTAssertEqual(SFTP.settings(text: ok), .init(checksServer: true, runsNothing: true, hops: ["hop"]))
         for s in ["stricthostkeychecking false\nuserknownhostsfile /a", "stricthostkeychecking ask\nuserknownhostsfile /dev/null"] { XCTAssertEqual(SFTP.settings(text: s), .init(checksServer: false, runsNothing: true)) }
         XCTAssertFalse(SFTP.settings(text: ok + "\nproxycommand /opt/tool %h").runsNothing); XCTAssertEqual(SFTP.settings(text: ""), .init(checksServer: false, runsNothing: false))
         XCTAssertEqual(SFTP.methods("hi\nAuthenticated using \"publickey\" with partial success.\nAuthenticated to h ([1.2.3.4]:22) using \"password\".\n"), ["publickey", "password"])
         for q in ["me@codeberg.org's password:", "(me@h) Password:"] { XCTAssertTrue(Questions.asksForPassword(q)) }
         for q in ["(me@h) New password:", "(me@h) One-time password:", "(me@h) Code:", "Password:"] { XCTAssertFalse(Questions.asksForPassword(q)) }
+    }
+
+    func testARefusalAfterAnAcceptedKeyDropsOnlyThePassword() throws {
+        let k = Kept(), log = dir.appendingPathComponent("log"), pw = "me@h's password:", pass = "Enter passphrase for key 'k':", both = ["h|" + pass: "words", "h|" + pw: "old"]
+        k.d = both
+        XCTAssertThrowsError(try signIn(k, [pass, pw], right: "new", type: "x", before: "Authenticated using \"publickey\" with partial success.", log: log)); XCTAssertEqual(k.d, ["h|" + pass: "words"])
+        // Signed in to a server on the way, then refused by the real one.
+        k.d = ["h|" + pw: "old"]
+        XCTAssertThrowsError(try signIn(k, [pw], right: "new", type: "x", rules: .init(checksServer: true, runsNothing: true, hops: ["hop"]), before: "Authenticated to hop ([1.1.1.1]:22) using \"password\".", log: log)); XCTAssertEqual(k.d, [:])
+    }
+    func testCancellingStopsAtOnce() throws {
+        let k = Kept(), log = dir.appendingPathComponent("log"), t = Date()
+        XCTAssertThrowsError(try signIn(k, ["me@h's password:", "me@h's password:"], right: "x", type: "CANCEL", cancel: true, log: log)) { XCTAssertEqual($0.localizedDescription, "Stopped connecting.") }
+        XCTAssertLessThan(Date().timeIntervalSince(t), 5); XCTAssertEqual(try String(contentsOf: log, encoding: .utf8).split(separator: "\n").count, 1)
+    }
+    func testSettingsOfServersOnTheWay() {
+        func ask(_ host: String) -> Questions.Settings { SFTP.settings(["/usr/bin/ssh", "-F", cfg.path, "-s", "--", host, "sftp"]) }
+        let cfg = put(dir, "cfg", "Host a\n ProxyJump good\nHost b\n ProxyJump good,me@bad:2222\nHost c\n ProxyJump a\nHost d\n ProxyJump b\nHost bad\n ProxyCommand /opt/tool %h\n")
+        for h in ["a", "c", "plain"] { XCTAssertTrue(ask(h).runsNothing, h) }; for h in ["b", "d", "bad"] { XCTAssertFalse(ask(h).runsNothing, h) }
     }
 }
