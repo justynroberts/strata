@@ -1,24 +1,19 @@
 // MIT License - Copyright (c) fintonlabs.com
 import AppKit
+import StrataCore
 
-/// The question ssh would ask in a terminal, as a dialog. The answer goes straight back to ssh, and is kept in the Keychain if the box is ticked.
+/// The question ssh would ask in a terminal, as a dialog. The answer goes straight back to ssh, and the app keeps it in the Keychain if the box is ticked and it works.
 @MainActor
 enum AskPass {
-    static func run(_ host: String) -> Never {
+    static func run(_ socket: String) -> Never {
         let said = CommandLine.arguments.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        let env = ProcessInfo.processInfo.environment, notes = env["STRATA_ASKPASS_NOTES"]
-        let line = Data(said.utf8).base64EncodedString(), keepable = ServerSecrets.keepable(said)
-        // Asked the same thing twice in one connection means the last answer was wrong.
-        let again = notes.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }?.components(separatedBy: "\n").contains(line) == true
-        func answer(_ s: String) -> Never {
-            if let n = notes {
-                let fd = open(n, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
-                if fd >= 0 { let d = line + "\n"; write(fd, d, d.utf8.count); close(fd) }
-            }
-            print(s); exit(0)
-        }
-        if keepable {
-            if again { ServerSecrets.set(host, said, nil) } else if let s = ServerSecrets.get(host, said) { answer(s) }
+        let env = ProcessInfo.processInfo.environment, host = env["STRATA_ASKPASS_HOST"] ?? "the server"
+        // The app decides. It refuses anything that its own ssh didn't start.
+        guard let c = QuestionsClient(path: socket), let r = c.ask(said) else { exit(1) }
+        var again = false, keepable = false
+        switch r {
+        case let .answer(s): print(s); exit(0)
+        case let .dialog(a, k): again = a; keepable = k
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -50,7 +45,7 @@ enum AskPass {
         // The SFTP check answers the real dialog: text to type, or nothing to cancel.
         if let answer = ProcessInfo.processInfo.environment["STRATA_ASKPASS_ANSWER"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                FileHandle.standardError.write(Data("dialog: \(a.messageText)\n".utf8))
+                if let l = ProcessInfo.processInfo.environment["STRATA_ASKPASS_LOG"] { let d = a.messageText + "\n", fd = open(l, O_WRONLY | O_CREAT | O_APPEND, 0o600); write(fd, d, d.utf8.count); close(fd) }
                 MainActor.assumeIsolated { field.stringValue = answer; a.buttons[answer.isEmpty ? 1 : 0].performClick(nil) }
             }
             RunLoop.main.add(Timer(timeInterval: 0.1, repeats: true) { _ in }, forMode: .modalPanel)
@@ -58,7 +53,7 @@ enum AskPass {
         #endif
         guard a.runModal() == .alertFirstButtonReturn else { exit(1) }
         if trust || yes { print(trust ? "yes" : ""); exit(0) }
-        if keepable, keep.state == .on { ServerSecrets.set(host, said, field.stringValue) }
-        answer(field.stringValue)
+        c.said(field.stringValue, keep: keepable && keep.state == .on)
+        print(field.stringValue); exit(0)
     }
 }

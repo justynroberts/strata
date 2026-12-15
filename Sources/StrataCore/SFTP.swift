@@ -83,7 +83,7 @@ public final class SFTP: @unchecked Sendable {
     /// Names exactly as the server spells them. macOS rewrites accented letters in paths, and Linux would then not know the file.
     private var spelled: [String: Data?] = [:]
     public private(set) var home = "/"
-    private var notes: URL?
+    private let questions: Questions?
 
     static func ssh(_ host: String, key: String? = nil) throws -> [String] {
         guard let t = Remote.target(host) else { throw FileOpError("“\(host)” isn’t a server address.") }
@@ -103,16 +103,36 @@ public final class SFTP: @unchecked Sendable {
     }
 
     /// `askpass` is a program ssh runs to ask for a password or about an unknown server.
-    public convenience init(host: String, key: String? = nil, askpass: String?) throws {
-        var env = ProcessInfo.processInfo.environment
-        if let a = askpass { env["SSH_ASKPASS"] = a; env["SSH_ASKPASS_REQUIRE"] = "force"; env["STRATA_ASKPASS"] = host }
-        // Where the dialog notes what it has answered, so a remembered password that is wrong isn't tried twice.
-        let notes = FileManager.default.temporaryDirectory.appendingPathComponent("strata-ask-\(UUID().uuidString)")
-        env["STRATA_ASKPASS_NOTES"] = notes.path
-        try self.init(command: Self.ssh(host, key: key), environment: env)
-        self.notes = notes
+    convenience init(host: String, key: String? = nil, askpass: String?, vault: Vault?) throws {
+        let command = try Self.ssh(host, key: key)
+        var env = ProcessInfo.processInfo.environment, q: Questions?
+        if let a = askpass, let v = vault {
+            let made = try Questions(host: host, vault: v) { Self.checksIdentity(command) }
+            env["SSH_ASKPASS"] = a; env["SSH_ASKPASS_REQUIRE"] = "force"; env["STRATA_ASKPASS"] = made.path; env["STRATA_ASKPASS_HOST"] = host
+            q = made
+        }
+        try self.init(command: command, environment: env, questions: q)
     }
-    init(command: [String], environment: [String: String]? = nil) throws {
+    /// Some people switch host key checking off for local addresses. Then anything at that address could be the server.
+    static func checksIdentity(_ command: [String]) -> Bool {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: command[0]); p.arguments = Array(command.dropFirst().dropLast(4)) + ["-G", "--", command[command.count - 2]]
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
+        return p.terminationStatus == 0 && checksIdentity(settings: text)
+    }
+    static func checksIdentity(settings: String) -> Bool {
+        var strict = false, known = false
+        for l in settings.split(whereSeparator: \.isNewline) {
+            let w = l.split(separator: " ").map(String.init); guard w.count > 1 else { continue }
+            if w[0] == "stricthostkeychecking" { strict = !["no", "off", "false"].contains(w[1]) }
+            if w[0] == "userknownhostsfile" { known = w[1] != "/dev/null" && w[1] != "none" }
+        }
+        return strict && known
+    }
+    init(command: [String], environment: [String: String]? = nil, questions q: Questions? = nil) throws {
+        questions = q
         process.executableURL = URL(fileURLWithPath: command[0]); process.arguments = Array(command.dropFirst())
         if let e = environment { process.environment = e }
         process.standardInput = toServer; process.standardOutput = fromServer; process.standardError = errors
@@ -123,6 +143,7 @@ public final class SFTP: @unchecked Sendable {
     func connect() throws {
         let hello = Waiter()
         try lock.withLock { if dead { throw FileOpError("Stopped connecting.") }; waiting[0] = hello; heard = DispatchTime.now().uptimeNanoseconds; try process.run() }
+        questions?.launched(process.processIdentifier)
         let t = DispatchSource.makeTimerSource(queue: .global()); t.schedule(deadline: .now() + 1, repeating: 1)
         t.setEventHandler { [weak self] in self?.look() }; t.resume(); watchdog = t
         let quiet = DispatchGroup(); quiet.enter()
@@ -138,7 +159,8 @@ public final class SFTP: @unchecked Sendable {
             lock.withLock { patience = Self.patience }
             // Anything but a full path would change which server the address names.
             if case let h = try realpath("."), h.hasPrefix("/") { home = h }
-        } catch { close(); throw error }
+            questions?.finish(true); questions?.close()
+        } catch { questions?.finish(false); close(); throw error }
     }
     deinit { close() }
     /// How long a server may say nothing while something is being waited for. Slow is fine; silent is not.
@@ -150,7 +172,7 @@ public final class SFTP: @unchecked Sendable {
         lock.withLock { stalled = true }; close()
     }
     public var isAlive: Bool { lock.withLock { !dead } }
-    public func close() { watchdog?.cancel(); drop(); if let n = notes { unlink(n.path) }; if process.isRunning { process.terminate() } }
+    public func close() { watchdog?.cancel(); drop(); questions?.close(); if process.isRunning { process.terminate() } }
 
     // MARK: Packets
 
@@ -394,6 +416,7 @@ public final class SFTPPool: @unchecked Sendable {
     private var slots: [String: Slot] = [:]
     /// Set once at launch.
     public var askpass: String?
+    public var vault: Vault?
     private var keys: [String: String] = [:]
     /// Key files chosen for particular servers. The others use whatever ssh would.
     public func use(keys k: [String: String]) { lock.withLock { keys = k } }
@@ -414,7 +437,7 @@ public final class SFTPPool: @unchecked Sendable {
         s.connecting = true; s.c = nil; s.failure = nil
         s.cond.unlock()
         do {
-            let c = try open?(host) ?? SFTP(host: host, key: lock.withLock { keys[host] }, askpass: askpass)
+            let c = try open?(host) ?? SFTP(host: host, key: lock.withLock { keys[host] }, askpass: askpass, vault: vault)
             let gone = s.cond.withLock { s.c = c; return s.closed }
             if gone { c.close() }
             try c.connect()

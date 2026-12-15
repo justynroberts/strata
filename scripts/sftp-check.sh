@@ -37,8 +37,8 @@ Host keyed
   HostName 127.0.0.1
   Port $PORT
   IdentityAgent none
-  UserKnownHostsFile $T/k/known
-  StrictHostKeyChecking accept-new
+  UserKnownHostsFile $T/k/known2
+  StrictHostKeyChecking ask
 Host nobody
   HostName 127.0.0.1
   Port $PORT
@@ -51,6 +51,7 @@ Host nobody
 C
 /usr/sbin/sshd -D -e -f "$T/k/sshd" 2> "$T/k/log" & PID=$!
 sleep 1; kill -0 "$PID" || { cat "$T/k/log"; exit 1; }
+ssh-keygen -q -t ed25519 -N 'open sesame' -f "$T/k/locked"; cat "$T/k/locked.pub" >> "$T/k/allowed"
 W="/sftp:/testbox$F/www"; S="$T/script"; shot() { [ -n "$SHOTS" ] && echo "shot $SHOTS/$1.png" || true; }
 {
 echo "size 1360x840"; echo "go $A"; echo "server $W"; echo "other $W"; echo "wait 0.5"; echo "pane 1"; echo "loaded"
@@ -75,25 +76,19 @@ echo "# cut and paste brings a file here and takes it from there"
 echo "select Résumé.txt"; echo "key cmd+x"; echo "pane 0"; echo "key cmd+v"; echo "wait 1.5"; echo "press Keep Both"; echo "idle"; echo "missing $F/www/Résumé.txt"; echo "exists $A/Résumé 2.txt"
 echo "# no password prompt, no hang, just the reason"
 echo "go /sftp:/testbox$F/nothing"; echo "fails"; echo "go $A"; echo "wait 0.5"
-echo "# a chosen key, with the passphrase from the Keychain"
-echo "serverkey keyed $T/k/locked"; echo "go /sftp:/keyed$F/www"; echo "loaded"; echo "go $A"; echo "wait 0.5"
+K="/sftp:/keyed$F/www"
+echo "# a new server and a chosen key: cancelling stops, and nothing is remembered"
+echo "serverkey keyed $T/k/locked"; echo "answer "; echo "go $K"; echo "fails"; echo "asked 1"; echo "missing $T/k/known2"; echo "go $A"; echo "wait 0.5"
+echo "# trust it and type the passphrase; the next time nothing is asked"
+echo "answer open sesame"; echo "go $K"; echo "loaded"; echo "asked 3"; echo "go $A"; echo "hangup keyed"; echo "answer "; echo "go $K"; echo "loaded"; echo "asked 3"
+echo "# a wrong remembered passphrase is tried once, then asked for and replaced"
+echo "go $A"; echo "hangup keyed"; echo "sh ssh-keygen -q -p -P 'open sesame' -N 'new words' -f $T/k/locked"; echo "answer new words"; echo "go $K"; echo "loaded"; echo "asked 4"
+echo "go $A"; echo "hangup keyed"; echo "answer "; echo "go $K"; echo "loaded"; echo "asked 4"; echo "go $A"; echo "wait 0.5"
 echo "# saved searches"
 echo "query hero"; echo "scope Subfolders"; echo "wait 1.2"; echo "shown hero.png"; echo "keepsearch Heroes"; echo "query "; echo "go $T"; echo "wait 0.8"; echo "runsearch Heroes"; echo "wait 1.5"; echo "at $A"; echo "shown hero.png"; shot 23-saved
 echo "query "; echo "cmd connect"; echo "wait 1"; shot 24-connect; echo "closeui"
 } > "$S"
 swift build 2>&1 | grep -E "error:" && exit 1
-# The dialogs ssh opens through Strata: an unknown server, then a key with a passphrase.
-ssh-keygen -q -t ed25519 -N 'open sesame' -f "$T/k/locked"; cat "$T/k/locked.pub" >> "$T/k/allowed"
-ask() { echo 'ls' | STRATA_ASKPASS=keyed STRATA_ASKPASS_NOTES="$T/notes$RANDOM" STRATA_ASKPASS_ANSWER="$1" SSH_ASKPASS="$PWD/.build/debug/Strata" SSH_ASKPASS_REQUIRE=force \
-  sftp -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o UserKnownHostsFile="$T/k/known2" -o StrictHostKeyChecking=ask -o NumberOfPasswordPrompts=2 -i "$T/k/locked" -P "$PORT" 127.0.0.1 > "$T/ask" 2>&1; }
-ask "" && { echo "FAIL cancelling still connected"; exit 1; }
-[ ! -s "$T/k/known2" ] || { echo "FAIL cancelling remembered the server"; exit 1; }
-ask "open sesame" || { echo "FAIL dialogs"; cat "$T/ask"; exit 1; }
-grep -q "connected to keyed before" "$T/ask" && grep -q "Sign in to keyed" "$T/ask" && echo "ok   ssh dialogs" || { cat "$T/ask"; exit 1; }
-# Remembered: the second time nothing is asked. After the passphrase changes, the old one is tried once and then asked for.
-ask "" || { echo "FAIL the passphrase was not remembered"; cat "$T/ask"; exit 1; }
-grep -q "dialog:" "$T/ask" && { echo "FAIL asked again"; exit 1; }
-ssh-keygen -q -p -P 'open sesame' -N 'new words' -f "$T/k/locked" > /dev/null
-ask "new words" || { echo "FAIL a wrong remembered passphrase was not replaced"; cat "$T/ask"; exit 1; }
-ask "" && echo "ok   passphrase remembered, and replaced when wrong" || { echo "FAIL the new passphrase was not remembered"; exit 1; }
-STRATA_SSH_CONFIG="$T/k/config" STRATA_DEFAULTS="$SUITE" STRATA_SCRIPT="$S" .build/debug/Strata
+# A program that isn't ssh must get nothing out of the helper.
+STRATA_ASKPASS="$T/none" .build/debug/Strata "Enter passphrase for key '$T/k/locked':" && { echo "FAIL the helper answered a stranger"; exit 1; }
+STRATA_ASKPASS_ANSWER= STRATA_ASKPASS_LOG="$T/asked" STRATA_SSH_CONFIG="$T/k/config" STRATA_DEFAULTS="$SUITE" STRATA_SCRIPT="$S" .build/debug/Strata

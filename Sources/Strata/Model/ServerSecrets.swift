@@ -1,6 +1,7 @@
 // MIT License - Copyright (c) fintonlabs.com
 import Foundation
 import Security
+import StrataCore
 
 /// Passwords and key passphrases the person asked to keep, in the Mac's Keychain. Filed by server and by ssh's exact
 /// question, so one server can never be given the answer to another's.
@@ -35,9 +36,5 @@ enum ServerSecrets {
             SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: a] as CFDictionary)
         }
     }
-    /// Passwords and passphrases can be kept. One-time codes and requests to change a password can't be reused.
-    static func keepable(_ question: String) -> Bool {
-        let q = question.lowercased()
-        return (q.contains("password") || q.contains("passphrase")) && !["one-time", "one time", "otp", "code", "token", "new ", "current", "retype", "again"].contains { q.contains($0) }
-    }
+    static let vault = Vault(get: { get($0, $1) }, set: { set($0, $1, $2) })
 }

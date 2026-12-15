@@ -97,6 +97,10 @@ enum Driver {
         case "off": if let c = Cmd(rawValue: arg) { expect(!c.enabled(w), line, "enabled") }
         case "keepsearch": AppState.shared.searches.append(SavedSearch(name: arg, query: t.query, scope: t.scope.rawValue, folder: t.path!))
         case "runsearch": if let s = AppState.shared.searches.first(where: { $0.name == arg }) { t.run(s) } else { expect(false, line, "not saved") }
+        case "answer": setenv("STRATA_ASKPASS_ANSWER", arg, 1)
+        case "hangup": SFTPPool.shared.close(arg)
+        case "sh": expect((try? Shell.run("/bin/sh", ["-c", arg])) != nil, line)
+        case "asked": let n = ((try? String(contentsOfFile: ProcessInfo.processInfo.environment["STRATA_ASKPASS_LOG"] ?? "", encoding: .utf8)) ?? "").split(separator: "\n").count; expect(n == Int(arg), line, "\(n)")
         case "serverkey": let x = arg.split(separator: " ", maxSplits: 1).map(String.init); AppState.shared.serverKeys[x[0]] = x[1]
         case "server": AppState.shared.servers = [arg]
         case "recents": t.go(.recents)
