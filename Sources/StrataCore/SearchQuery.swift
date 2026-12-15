@@ -15,6 +15,13 @@ public struct SearchQuery: Equatable, Sendable {
     public var isEmpty: Bool { self == SearchQuery() }
     public var text: String { words.joined(separator: " ") }
 
+    /// What a name may end in, for asking an index. Nil when the extension alone can't decide.
+    public var endings: [String]? {
+        if !exts.isEmpty { return exts.sorted() }
+        if kinds.isEmpty || kinds.contains(.folder) || kinds.contains(.other) { return nil }
+        return kinds.flatMap(\.extensions).sorted()
+    }
+
     public init() {}
     public init(_ raw: String, now: Date = Date()) {
         for token in raw.split(separator: " ").map(String.init) {

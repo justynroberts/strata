@@ -12,7 +12,10 @@ final class Spotlight {
 
     init(_ predicate: NSPredicate, scope: String?, limit: Int = 2000, sort: String? = nil, done: @escaping ([String], Bool) -> Void) {
         self.done = done
-        q.predicate = predicate
+        // NSMetadataQuery throws, which ends the app, if an AND or OR holds only one condition.
+        var p = predicate
+        while let c = p as? NSCompoundPredicate, c.compoundPredicateType != .not, c.subpredicates.count == 1, let only = c.subpredicates[0] as? NSPredicate { p = only }
+        q.predicate = p
         q.searchScopes = [scope.map { URL(fileURLWithPath: $0) as Any } ?? NSMetadataQueryLocalComputerScope]
         if let sort { q.sortDescriptors = [NSSortDescriptor(key: sort, ascending: false)] }
         token = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: q, queue: .main) { [weak self] _ in

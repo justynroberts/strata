@@ -330,6 +330,11 @@ final class BrowserTab: Identifiable {
                     parts.append(self.scope == .contents ? NSPredicate(format: "kMDItemTextContent CONTAINS[cd] %@", w)
                                                          : NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", w))
                 }
+                // Asked of Spotlight too: it returns only so many, and filtering those afterwards could leave none.
+                if let e = q.endings {
+                    let any = e.map { NSPredicate(format: "kMDItemFSName ENDSWITH[c] %@", "." + $0) }
+                    parts.append(any.count == 1 ? any[0] : NSCompoundPredicate(orPredicateWithSubpredicates: any))
+                }
                 if parts.isEmpty { parts = [NSPredicate(format: "kMDItemFSName LIKE '*'")] }
                 let wordless = { var c = q; if self.scope == .contents { c.words = [] }; return c }()
                 self.spot = Spotlight(NSCompoundPredicate(andPredicateWithSubpredicates: parts), scope: self.scope == .contents ? p : nil) { paths, _ in

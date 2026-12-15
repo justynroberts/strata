@@ -120,4 +120,11 @@ final class LogicTests: TempCase {
         XCTAssertEqual(by(.name, true), ["zed", "b2.txt", "b10.txt"])
         XCTAssertEqual(by(.size, false), ["zed", "b10.txt", "b2.txt"])
     }
+
+    func testEndingsAskedOfAnIndex() {
+        XCTAssertNil(SearchQuery("beach").endings); XCTAssertNil(SearchQuery("kind:folder").endings)
+        XCTAssertEqual(SearchQuery("ext:pdf").endings, ["pdf"])
+        let e = SearchQuery("kind:image").endings ?? []
+        XCTAssertTrue(e.contains("jpg") && e.contains("heic")); XCTAssertFalse(e.contains("pdf"))
+    }
 }

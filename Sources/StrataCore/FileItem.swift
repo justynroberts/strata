@@ -33,6 +33,9 @@ public enum FileKind: String, CaseIterable, Codable, Sendable {
         return t
     }()
 
+    /// The extensions that mean this kind. Folders and "other" have none.
+    public var extensions: [String] { Self.table.filter { $0.value == self }.map(\.key).sorted() }
+
     /// Extension lookup only, so it is cheap enough to run for every file in a scan.
     public static func of(ext: String, isDirectory: Bool = false) -> FileKind {
         let known = table[ext.lowercased()]

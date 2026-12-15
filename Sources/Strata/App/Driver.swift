@@ -91,6 +91,13 @@ enum Driver {
         case "shot": await shot(arg, w)
         case "exists": expect(FileManager.default.fileExists(atPath: arg), line)
         case "missing": expect(!FileManager.default.fileExists(atPath: arg), line)
+        case "recents": t.go(.recents)
+        case "tagged": t.go(.tag(arg))
+        case "searched":
+            // Spotlight answers when it likes, so this waits for it and only insists that it ended.
+            try? await Task.sleep(for: .milliseconds(400))
+            for _ in 0..<200 where t.searching || t.loading { try? await Task.sleep(for: .milliseconds(50)) }
+            print("note “\(t.query)” in \(t.scope.rawValue): \(t.shown.count) found"); expect(!t.searching && !t.loading, line, "still searching")
         case "shown": expect(t.shown.map(\.name).joined(separator: ",") == arg, line, t.shown.map(\.name).joined(separator: ","))
         case "selected": let s = t.selected.map(\.name).joined(separator: ","); expect(s == arg, line, s)
         case "at": expect(t.path == arg, line, t.path ?? "-")

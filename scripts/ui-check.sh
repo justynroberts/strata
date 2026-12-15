@@ -49,6 +49,9 @@ echo "key F7"; echo "wait 1"; echo "exists $A/New Folder"; echo "focus NSTextVie
 echo "select Plans"; echo "key F8"; echo "wait 1"; echo "missing $A/Plans"; echo "key cmd+z"; echo "wait 1"; echo "exists $A/Plans"
 echo "# search"
 echo "query kind:image"; echo "shown Photo 1.jpg,Photo 2.jpg,Photo 3.jpg"; echo "query beach"; echo "scope Subfolders"; echo "wait 1"; shot 03-search; echo "query "; echo "wait 0.3"
+echo "# every kind of question to Spotlight: a wrongly built one ends the app"
+for s in "This Mac" "Inside files"; do echo "scope $s"; for q in "safari" "safari app" "kind:image" "ext:pdf" "kind:folder" "beach kind:image" "a\"b'c*%@\\"; do echo "query $q"; echo "searched"; done; done
+echo "query "; echo "scope Subfolders"; echo "recents"; echo "searched"; echo "tagged Red"; echo "searched"; echo "go $A"; echo "wait 0.8"
 echo "# a filter must never leave something hidden selected"
 echo "select Website"; echo "query beach"; echo "wait 1"; echo "selected "; echo "query "; echo "wait 0.3"
 echo "query beach"; echo "scope Subfolders"; echo "wait 1"; echo "select Beach 1.jpg"; echo "query "; echo "wait 0.5"; echo "selected "
